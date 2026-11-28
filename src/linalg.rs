@@ -8,7 +8,7 @@ use faer::linalg::triangular_solve::{
 };
 use faer::reborrow::{Reborrow, ReborrowMut};
 use faer::{Accum, ColMut, Mat, MatMut, MatRef, Par, Spec};
-use fearless_simd::{Level, dispatch};
+use fearless_simd::{Level, dispatch, prelude::*};
 
 use crate::{Error, Result};
 
@@ -131,17 +131,18 @@ impl CholeskyFactor {
         }
 
         let lower = self.lower.as_ref();
-        dispatch!(Level::new(), _ => solved_square_norms(lower, x, values, scratch));
+        dispatch!(Level::new(), simd => solved_square_norms(simd, lower, x, values, scratch));
     }
 }
 
-/// Computes the squared norm of `lower^-1 @ x[i, :].T` for each row of `x` with faer.
+/// Computes the squared norm of `lower^-1 @ x[i, :].T` for each row of `x`.
 ///
 /// A portable build compiles the loops of the crate for the baseline target, which is SSE2 on
 /// x86-64. This function and `add_weighted_gram_faer` run inside `dispatch!`, which compiles their
 /// loops for the SIMD level of the CPU.
 #[inline(always)]
-fn solved_square_norms(
+fn solved_square_norms<S: Simd>(
+    simd: S,
     lower: MatRef<f64>,
     x: MatRef<f64>,
     values: &mut [f64],
@@ -170,11 +171,121 @@ fn solved_square_norms(
             solved_chunk.copy_from(x_chunk);
         }
         // Solve `L Z' = X'`. Then accumulate the squared row norms of `Z` one column at a time.
-        solve_lower_triangular_in_place(lower, solved_chunk.rb_mut().transpose_mut(), Par::Seq);
+        solve_columns(simd, lower, solved_chunk.rb_mut());
         let solved_chunk = solved_chunk.rb();
         column_dot_products(solved_chunk, solved_chunk, &mut values[start..start + rows]);
         start += rows;
     }
+}
+
+/// Solves `lower @ Z.T = z.T` in place for column-major `z`. Recursively splits the columns
+/// until at most `UNSPLIT_MAX_COLS` remain so most of the work happens in large matrix products.
+///
+/// Because a recursive function can't be inlined into the `dispatch!` closure, the base case
+/// calls `simd.vectorize` to compile `solve_diagonal_block` with the dispatched SIMD features.
+fn solve_columns<S: Simd>(simd: S, lower: MatRef<f64>, mut z: MatMut<f64>) {
+    let k = z.ncols();
+    if k > UNSPLIT_MAX_COLS {
+        // Split at a multiple of 4 so only the last diagonal block can be narrower than 4 columns.
+        let split = (k / 2).next_multiple_of(4);
+        let (mut left, mut right) = z.split_at_col_mut(split);
+        solve_columns(simd, lower.submatrix(0, 0, split, split), left.rb_mut());
+        let coupling = lower.submatrix(split, 0, k - split, split).transpose();
+        matmul(
+            right.rb_mut(),
+            Accum::Add,
+            left.rb(),
+            coupling,
+            -1.0,
+            Par::Seq,
+        );
+        let rest = k - split;
+        return solve_columns(simd, lower.submatrix(split, split, rest, rest), right);
+    }
+    // Solve 4 columns at a time: subtract `solved @ L[j..j+width, 0..j].T`, then solve the diagonal
+    // block. `solve_diagonal_block` uses explicit SIMD because faer's triangular-solve base case
+    // relies on auto-vectorization, but LLVM 23 leaves it scalar since it doesn't vectorize loops
+    // advancing slices with `split_first_mut().unwrap_unchecked()`.
+    simd.vectorize(
+        #[inline(always)]
+        || {
+            for j in (0..k).step_by(4) {
+                let width = 4.min(k - j);
+                let (solved, block) = z.rb_mut().split_at_col_mut(j);
+                let mut block = block.subcols_mut(0, width);
+                if j > 0 {
+                    let coupling = lower.submatrix(j, 0, width, j).transpose();
+                    matmul(
+                        block.rb_mut(),
+                        Accum::Add,
+                        solved.rb(),
+                        coupling,
+                        -1.0,
+                        Par::Seq,
+                    );
+                }
+                let diagonal = lower.submatrix(j, j, width, width);
+                match width {
+                    1 => solve_diagonal_block::<S, 1>(simd, diagonal, block),
+                    2 => solve_diagonal_block::<S, 2>(simd, diagonal, block),
+                    3 => solve_diagonal_block::<S, 3>(simd, diagonal, block),
+                    _ => solve_diagonal_block::<S, 4>(simd, diagonal, block),
+                }
+            }
+        },
+    );
+}
+
+/// Solves `diagonal @ Z.T = block.T` in place for column-major `block`, reading only the lower
+/// triangle of `diagonal`.
+#[inline(always)]
+fn solve_diagonal_block<S: Simd, const B: usize>(
+    simd: S,
+    diagonal: MatRef<f64>,
+    block: MatMut<f64>,
+) {
+    use crate::simd::{load, store};
+    let negated: [[f64; B]; B] = std::array::from_fn(|c| {
+        std::array::from_fn(|m| if m < c { -diagonal[(c, m)] } else { 0.0 })
+    });
+    let inverse: [f64; B] = std::array::from_fn(|c| diagonal[(c, c)].recip());
+    let rows = block.nrows();
+    let mut columns = block
+        .col_iter_mut()
+        .map(|column| column.try_as_col_major_mut().unwrap().as_slice_mut());
+    let mut columns: [&mut [f64]; B] = std::array::from_fn(|_| columns.next().unwrap());
+    // A separate pass for the final partial vector keeps its length checks out of the main loop.
+    let full = rows - rows % S::f64s::LEN;
+    for i in (0..full).step_by(S::f64s::LEN) {
+        let z =
+            std::array::from_fn(|c| S::f64s::from_slice(simd, &columns[c][i..i + S::f64s::LEN]));
+        let z = substitute::<S, B>(z, &negated, &inverse);
+        for (column, z) in columns.iter_mut().zip(z) {
+            z.store_slice(&mut column[i..i + S::f64s::LEN]);
+        }
+    }
+    if full < rows {
+        let z = std::array::from_fn(|c| load(simd, &columns[c][full..]));
+        let z = substitute::<S, B>(z, &negated, &inverse);
+        for (column, z) in columns.iter_mut().zip(z) {
+            store::<S>(z, &mut column[full..]);
+        }
+    }
+}
+
+#[inline(always)]
+fn substitute<S: Simd, const B: usize>(
+    mut z: [S::f64s; B],
+    negated: &[[f64; B]; B],
+    inverse: &[f64; B],
+) -> [S::f64s; B] {
+    for c in 0..B {
+        for m in 0..c {
+            z[c] = z[m].mul_add(negated[c][m], z[c]);
+        }
+        z[c] *= inverse[c];
+    }
+    z
 }
 
 /// Writes the dot product of row `i` of `left` and row `i` of `right` to `values[i]` for
@@ -498,6 +609,9 @@ pub(crate) fn least_squares(matrix: &Mat<f64>, rhs: MatRef<'_, f64>) -> Result<M
 const MATRIX_SCRATCH_BYTES: usize = 2 * 1024 * 1024;
 
 const ROW_CHUNK: usize = 256;
+
+/// Maximum column count `solve_columns` handles without splitting.
+const UNSPLIT_MAX_COLS: usize = 64;
 
 /// faer is faster for k<8 (measured on M5 and M2).
 #[cfg(accelerate)]
@@ -909,46 +1023,62 @@ mod tests {
 
     #[test]
     fn quadratic_form_rows_wide_design() {
-        // Exercise both layouts across full and partial blocks.
-        let (n, k) = (20_003, 12);
-        let x = Mat::from_fn(n, k, |i, j| ((7 * i + 3 * j) % 13) as f64 - 6.0);
-        let row_major: Vec<f64> = (0..n * k).map(|idx| x[(idx / k, idx % k)]).collect();
-        let row_major = MatRef::from_row_major_slice(&row_major, n, k);
-        let mut a = x.transpose() * x.as_ref();
-        for i in 0..k {
-            a[(i, i)] += 1.0;
-        }
-        let factor = cholesky_factor_logdet(&a).unwrap();
-        let inverse = cholesky_inverse_logdet(&a).unwrap().inverse;
-        let mut factored = vec![0.0; n];
-        factor.quadratic_form_rows(x.as_ref(), &mut factored, &mut MatrixScratch::default());
-        let mut inverted = vec![0.0; n];
-        quadratic_form_rows(
-            row_major,
-            &inverse,
-            &mut inverted,
-            &mut MatrixScratch::default(),
-        );
-        let mut product = vec![0.0; n * k];
-        rows_mul(
-            row_major,
-            &inverse,
-            MatMut::from_row_major_slice_mut(&mut product, n, k),
-        );
-        for i in 0..n {
-            let direct: f64 = (0..k)
-                .map(|r| {
-                    (0..k)
-                        .map(|s| x[(i, r)] * inverse[(r, s)] * x[(i, s)])
-                        .sum::<f64>()
-                })
-                .sum();
-            let multiplied: f64 = (0..k).map(|s| product[i * k + s] * x[(i, s)]).sum();
-            for value in [factored[i], inverted[i], multiplied] {
-                assert!(
-                    (value - direct).abs() < 1e-9 * direct.max(1.0),
-                    "row {i}: {value} vs {direct}"
-                );
+        // Exercise both layouts across full and partial blocks. In `solved_square_norms`,
+        // k = 5, 6, and 7 leave a trailing 1-, 2-, or 3-column block, and k = 69 splits into 36
+        // and 33 columns. Call it directly so k = 12 and 69 still run the triangular solve on
+        // Apple silicon, where `CholeskyFactor::quadratic_form_rows` uses the inverse for k >= 8.
+        for (n, k) in [
+            (20_003, 3),
+            (20_003, 5),
+            (20_003, 6),
+            (20_003, 7),
+            (20_003, 12),
+            (515, 69),
+        ] {
+            let x = Mat::from_fn(n, k, |i, j| ((7 * i + 3 * j) % 13) as f64 - 6.0);
+            let row_major: Vec<f64> = (0..n * k).map(|idx| x[(idx / k, idx % k)]).collect();
+            let row_major = MatRef::from_row_major_slice(&row_major, n, k);
+            let mut a = x.transpose() * x.as_ref();
+            for i in 0..k {
+                a[(i, i)] += 1.0;
+            }
+            let factor = cholesky_factor_logdet(&a).unwrap();
+            let inverse = cholesky_inverse_logdet(&a).unwrap().inverse;
+            let mut factored = vec![0.0; n];
+            factor.quadratic_form_rows(x.as_ref(), &mut factored, &mut MatrixScratch::default());
+            let mut solved = vec![0.0; n];
+            let (lower, scratch) = (factor.lower.as_ref(), &mut MatrixScratch::default());
+            dispatch!(Level::new(), simd => {
+                solved_square_norms(simd, lower, x.as_ref(), &mut solved, scratch);
+            });
+            let mut inverted = vec![0.0; n];
+            quadratic_form_rows(
+                row_major,
+                &inverse,
+                &mut inverted,
+                &mut MatrixScratch::default(),
+            );
+            let mut product = vec![0.0; n * k];
+            rows_mul(
+                row_major,
+                &inverse,
+                MatMut::from_row_major_slice_mut(&mut product, n, k),
+            );
+            for i in 0..n {
+                let direct: f64 = (0..k)
+                    .map(|r| {
+                        (0..k)
+                            .map(|s| x[(i, r)] * inverse[(r, s)] * x[(i, s)])
+                            .sum::<f64>()
+                    })
+                    .sum();
+                let multiplied: f64 = (0..k).map(|s| product[i * k + s] * x[(i, s)]).sum();
+                for value in [factored[i], solved[i], inverted[i], multiplied] {
+                    assert!(
+                        (value - direct).abs() < 1e-9 * direct.max(1.0),
+                        "k={k} row {i}: {value} vs {direct}"
+                    );
+                }
             }
         }
     }
