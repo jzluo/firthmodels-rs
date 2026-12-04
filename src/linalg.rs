@@ -59,6 +59,9 @@ fn finite_l2_norm(values: &[f64]) -> Option<f64> {
 pub(crate) struct CholeskySummary {
     pub(crate) inverse: Mat<f64>,
     pub(crate) log_determinant: f64,
+    /// Sum of `2 * (|ln(pivot)| + 1)` across the Cholesky pivots, bounding the pre-cancellation
+    /// scale of `log_determinant` and the `O(eps)` absolute error from relative error in each pivot.
+    pub(crate) log_determinant_scale: f64,
     pub(crate) minimum_pivot: f64,
 }
 
@@ -70,6 +73,8 @@ pub(crate) struct CholeskyFactor {
     #[cfg(accelerate)]
     cached_inverse: std::cell::OnceCell<Mat<f64>>,
     pub(crate) log_determinant: f64,
+    /// Sum of `2 * (|ln(pivot)| + 1)` across the Cholesky pivots.
+    pub(crate) log_determinant_scale: f64,
     pub(crate) minimum_pivot: f64,
     /// The smallest pivot of the factor of `D A D`, where `D = diag(A)^(-1/2)`.
     pub(crate) minimum_relative_pivot: f64,
@@ -391,6 +396,7 @@ pub(crate) fn cholesky_factor_logdet(matrix: &Mat<f64>) -> Result<CholeskyFactor
     let mut lower = matrix.clone();
     cholesky_lower_in_place(lower.as_mut())?;
     let mut log_determinant = 0.0;
+    let mut log_determinant_scale = 0.0;
     let mut minimum_pivot = f64::INFINITY;
     let mut minimum_relative_pivot = f64::INFINITY;
     for i in 0..n {
@@ -398,7 +404,9 @@ pub(crate) fn cholesky_factor_logdet(matrix: &Mat<f64>) -> Result<CholeskyFactor
         if !pivot.is_finite() || pivot <= 0.0 {
             return Err(Error::NotPositiveDefinite);
         }
-        log_determinant += 2.0 * pivot.ln();
+        let log_pivot = pivot.ln();
+        log_determinant += 2.0 * log_pivot;
+        log_determinant_scale += 2.0 * (log_pivot.abs() + 1.0);
         minimum_pivot = minimum_pivot.min(pivot);
         minimum_relative_pivot = minimum_relative_pivot.min(pivot / matrix[(i, i)].sqrt());
     }
@@ -407,6 +415,7 @@ pub(crate) fn cholesky_factor_logdet(matrix: &Mat<f64>) -> Result<CholeskyFactor
         #[cfg(accelerate)]
         cached_inverse: std::cell::OnceCell::new(),
         log_determinant,
+        log_determinant_scale,
         minimum_pivot,
         minimum_relative_pivot,
     })
@@ -438,6 +447,7 @@ pub(crate) fn cholesky_inverse_logdet(matrix: &Mat<f64>) -> Result<CholeskySumma
     Ok(CholeskySummary {
         inverse: factor.inverse(),
         log_determinant: factor.log_determinant,
+        log_determinant_scale: factor.log_determinant_scale,
         minimum_pivot: factor.minimum_pivot,
     })
 }
@@ -515,6 +525,7 @@ pub(crate) fn pivoted_cholesky_inverse_logdet(matrix: &Mat<f64>) -> Result<Chole
     }
 
     let mut log_determinant = 0.0;
+    let mut log_determinant_scale = 0.0;
     let mut minimum_pivot = f64::INFINITY;
     for i in 0..n {
         let pivot = lower[(i, i)];
@@ -527,7 +538,9 @@ pub(crate) fn pivoted_cholesky_inverse_logdet(matrix: &Mat<f64>) -> Result<Chole
                 required: n,
             });
         }
-        log_determinant += 2.0 * pivot.ln();
+        let log_pivot = pivot.ln();
+        log_determinant += 2.0 * log_pivot;
+        log_determinant_scale += 2.0 * (log_pivot.abs() + 1.0);
         minimum_pivot = minimum_pivot.min(pivot);
     }
 
@@ -545,6 +558,7 @@ pub(crate) fn pivoted_cholesky_inverse_logdet(matrix: &Mat<f64>) -> Result<Chole
     Ok(CholeskySummary {
         inverse,
         log_determinant,
+        log_determinant_scale,
         minimum_pivot,
     })
 }
@@ -576,7 +590,7 @@ pub(crate) fn normalized_qr_pivots(
 pub(crate) fn pivoted_qr_hat_logdet(
     weighted_design: &Mat<f64>,
     hat_diagonal: &mut [f64],
-) -> Result<f64> {
+) -> Result<(f64, f64)> {
     let (n, k) = weighted_design.shape();
     debug_assert_eq!(hat_diagonal.len(), n);
     if !weighted_design.as_ref().is_all_finite() {
@@ -591,7 +605,13 @@ pub(crate) fn pivoted_qr_hat_logdet(
         return Err(Error::RankDeficient { rank, required: k });
     }
 
-    let log_determinant = 2.0 * (0..k).map(|j| r[(j, j)].abs().ln()).sum::<f64>();
+    let mut log_determinant = 0.0;
+    let mut log_determinant_scale = 0.0;
+    for j in 0..k {
+        let log_pivot = r[(j, j)].abs().ln();
+        log_determinant += 2.0 * log_pivot;
+        log_determinant_scale += 2.0 * (log_pivot.abs() + 1.0);
+    }
 
     let q = qr.compute_thin_Q();
     hat_diagonal.fill(0.0);
@@ -600,7 +620,7 @@ pub(crate) fn pivoted_qr_hat_logdet(
             *leverage += value * value;
         }
     }
-    Ok(log_determinant)
+    Ok((log_determinant, log_determinant_scale))
 }
 
 /// Solves the square system `matrix * x = rhs` for every column of `rhs` with one LU
@@ -1171,7 +1191,7 @@ mod tests {
             [1.0, -1.1, 1.3]
         ];
         let mut hat_diagonal = vec![0.0; 5];
-        let log_determinant = pivoted_qr_hat_logdet(&x, &mut hat_diagonal).unwrap();
+        let (log_determinant, _) = pivoted_qr_hat_logdet(&x, &mut hat_diagonal).unwrap();
 
         let xtx = x.transpose() * x.as_ref();
         let cholesky = cholesky_inverse_logdet(&xtx).unwrap();
@@ -1210,7 +1230,7 @@ mod tests {
         ));
 
         let mut hat_diagonal = vec![0.0; 4];
-        let log_determinant = pivoted_qr_hat_logdet(&x, &mut hat_diagonal).unwrap();
+        let (log_determinant, _) = pivoted_qr_hat_logdet(&x, &mut hat_diagonal).unwrap();
         assert!((log_determinant - (20.0 * d * d).ln()).abs() < 1e-8);
         assert!((hat_diagonal.iter().sum::<f64>() - 2.0).abs() < 1e-8);
     }

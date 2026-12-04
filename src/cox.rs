@@ -1100,6 +1100,7 @@ fn cox_quantities(
 
     let mut quantities = IterationQuantities {
         log_likelihood: pass.log_likelihood,
+        log_likelihood_scale: pass.log_likelihood_scale,
         modified_score: pass.score.clone(),
         step_matrix: information,
         information: None,
@@ -1127,6 +1128,7 @@ fn cox_quantities(
         workspace,
     );
     quantities.log_likelihood += penalty_weight * cholesky.log_determinant;
+    quantities.log_likelihood_scale += penalty_weight * cholesky.log_determinant_scale;
 
     Ok(quantities)
 }
@@ -1323,6 +1325,7 @@ struct RiskSetPass {
     /// Risk-weighted covariate means at each event block, row-major `(n_event_blocks, k)`.
     x_bar: Vec<f64>,
     log_likelihood: f64,
+    log_likelihood_scale: f64,
     score: Vec<f64>,
 }
 
@@ -1381,6 +1384,7 @@ impl CoxWorkspace {
                 log_s0: Vec::new(),
                 x_bar: Vec::new(),
                 log_likelihood: 0.0,
+                log_likelihood_scale: 0.0,
                 score: vec![0.0; k],
             },
             firth: FirthWorkspace {
@@ -1406,6 +1410,7 @@ fn risk_set_pass(data: &CoxPrecomputed, inputs: &CaseInputs, beta: &[f64], pass:
         log_s0,
         x_bar,
         log_likelihood,
+        log_likelihood_scale,
         score,
     } = pass;
     pass_beta.clear();
@@ -1456,6 +1461,7 @@ fn risk_set_pass(data: &CoxPrecomputed, inputs: &CaseInputs, beta: &[f64], pass:
     // `CaseInputs` contains the event totals of the score and the log-likelihood. The scan computes
     // only the risk-set terms.
     let mut log_likelihood_sum = CompensatedSum::default();
+    let mut log_likelihood_abs = 0.0;
     let score = score.as_mut_slice();
     score.copy_from_slice(&inputs.event_feature_totals);
     with_const_k!(
@@ -1470,6 +1476,7 @@ fn risk_set_pass(data: &CoxPrecomputed, inputs: &CaseInputs, beta: &[f64], pass:
             x_bar,
             score,
             &mut log_likelihood_sum,
+            &mut log_likelihood_abs,
         ),
         {
             let event_block_ends = inputs.event_block_ends.as_slice();
@@ -1506,20 +1513,24 @@ fn risk_set_pass(data: &CoxPrecomputed, inputs: &CaseInputs, beta: &[f64], pass:
                     *score -= event_weight * *mean;
                 }
                 // Add the running maximum back to undo the risk-set scaling.
-                log_s0[e] = running_max_eta[i] + s0.ln();
+                let s0_ln = s0.ln();
+                log_s0[e] = running_max_eta[i] + s0_ln;
                 log_likelihood_sum.add(-event_weight * log_s0[e]);
+                log_likelihood_abs += event_weight * (1.0 + running_max_eta[i].abs() + s0_ln.abs());
                 block_s0[e] = s0;
                 e += 1;
             }
         },
     );
-    let event_eta: f64 = inputs
-        .event_feature_totals
-        .iter()
-        .zip(beta)
-        .map(|(total, beta)| total * beta)
-        .sum();
+    let mut event_eta = 0.0;
+    let mut event_eta_abs = 0.0;
+    for (&total, &beta) in inputs.event_feature_totals.iter().zip(beta) {
+        let term = total * beta;
+        event_eta += term;
+        event_eta_abs += term.abs();
+    }
     *log_likelihood = event_eta + inputs.event_offset_total + log_likelihood_sum.total();
+    *log_likelihood_scale = event_eta_abs + inputs.event_offset_total.abs() + log_likelihood_abs;
 }
 
 /// Runs the loop of `risk_set_pass` over the samples for `K` features.
@@ -1536,6 +1547,7 @@ fn scan_rows<S: Simd, const K: usize>(
     x_bar: &mut [f64],
     score: &mut [f64],
     log_likelihood_sum: &mut CompensatedSum,
+    log_likelihood_abs: &mut f64,
 ) {
     let event_block_ends = inputs.event_block_ends.as_slice();
     let (rows, _) = data.x[..inputs.risk_set_rows() * K].as_chunks::<K>();
@@ -1572,8 +1584,10 @@ fn scan_rows<S: Simd, const K: usize>(
             score_sums[j] -= event_weight * mean[j];
         }
         // Add the running maximum back to undo the risk-set scaling.
-        log_s0[e] = running_max_eta[i] + s0.ln();
+        let s0_ln = s0.ln();
+        log_s0[e] = running_max_eta[i] + s0_ln;
         log_likelihood_sum.add(-event_weight * log_s0[e]);
+        *log_likelihood_abs += event_weight * (1.0 + running_max_eta[i].abs() + s0_ln.abs());
         block_s0[e] = s0;
         e += 1;
     }

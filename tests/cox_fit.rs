@@ -1038,3 +1038,77 @@ fn decrement_tolerance_converges_on_large_scale_and_rejects_unpenalized_monotone
     let unp_fit = sep_data.model().options(unp_options).fit().unwrap();
     assert_ne!(unp_fit.status(), FitStatus::Converged);
 }
+
+#[test]
+fn rounding_noise_step_halves_instead_of_oscillating_across_optimum() {
+    // Near the optimum, the Firth penalty doubles the curvature relative to the Fisher
+    // information, so the full step jumps across the stationary point with an unchanged score
+    // magnitude and a 1-ULP log-likelihood dip. The solver must reject the full step, halve it,
+    // and converge instead of oscillating until max_iterations.
+    let x = [10_000.0, 0.0];
+    let time = [1.0, 2.0];
+    let event = [true, false];
+    let offset = [3.0_f64.ln() + 1e-7, 0.0];
+
+    let data = CoxData::new(MatrixView::from_row_major(&x, 2, 1).unwrap(), &time, &event).unwrap();
+    let fit = data.model().offset(&offset).fit().unwrap();
+    assert_eq!(fit.status(), FitStatus::Converged);
+    assert!(
+        fit.iterations() <= 5,
+        "expected fast convergence, got {} iterations",
+        fit.iterations()
+    );
+    assert!(fit.covariance().is_some());
+    let decrement = fit.newton_decrement().unwrap();
+    assert!(
+        decrement < 1e-10,
+        "expected tiny decrement, got {decrement}"
+    );
+    assert!(
+        (10_000.0 * fit.coefficients()[0] + offset[0] - 3.0_f64.ln()).abs() < 1e-13,
+        "linear predictor {}, expected {}",
+        10_000.0 * fit.coefficients()[0] + offset[0],
+        3.0_f64.ln()
+    );
+}
+
+#[test]
+fn rounding_noise_accounts_for_penalty_cancellation_in_cox_log_likelihood() {
+    // Scaling the covariate by 10,000 makes the partial log-likelihood (-10.60) and Firth penalty
+    // (+9.88) nearly cancel (-0.72), so rounding noise in the final step is proportional to their
+    // pre-cancellation magnitudes rather than |ll|.
+    let base_x = [0.0, 1.0, 2.0, 0.0, 1.0, 2.0, 0.0, 1.0];
+    let scale = 10_000.0;
+    let scaled_x: Vec<f64> = base_x.iter().map(|&v| v * scale).collect();
+    let time = [1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0];
+    let event = [true; 8];
+
+    let mut tight_options = CoxOptions::default();
+    tight_options.solver.gradient_tolerance = 1e-10;
+    tight_options.solver.step_tolerance = 1e-10;
+    let base_fit = CoxData::new(
+        MatrixView::from_row_major(&base_x, 8, 1).unwrap(),
+        &time,
+        &event,
+    )
+    .unwrap()
+    .model()
+    .options(tight_options)
+    .fit()
+    .unwrap();
+    let scaled_fit = CoxData::new(
+        MatrixView::from_row_major(&scaled_x, 8, 1).unwrap(),
+        &time,
+        &event,
+    )
+    .unwrap()
+    .model()
+    .fit()
+    .unwrap();
+
+    assert_eq!(base_fit.status(), FitStatus::Converged);
+    assert_eq!(scaled_fit.status(), FitStatus::Converged);
+    assert!(scaled_fit.covariance().is_some());
+    let unscaled_coef = [scaled_fit.coefficients()[0] * scale];
+    assert_close(&unscaled_coef, base_fit.coefficients(), 1e-7);
+}

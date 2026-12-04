@@ -1361,3 +1361,49 @@ fn decrement_tolerance_does_not_falsely_converge_unpenalized_separation() {
         "expected small decrement, got {decrement}"
     );
 }
+
+#[test]
+fn rounding_noise_handles_penalty_and_mixed_scale_cancellation() {
+    // Scaling features so that unpenalized log-likelihood and Firth penalty cancel (or so that
+    // large and small pivots cancel inside log_determinant) must still converge and match the
+    // unscaled fit.
+    let reference = LogisticData::new(features())
+        .unwrap()
+        .model(separation::Y)
+        .fit()
+        .unwrap();
+    assert_eq!(reference.status(), FitStatus::Converged);
+
+    for (scales, max_step) in [([1e4, 1e4, 1e4, 1e4], 5.0), ([1e3, 1e-2, 1e3, 1e-2], 500.0)] {
+        let mut scaled_x = separation::X.to_vec();
+        for row in scaled_x.as_chunks_mut::<{ separation::P }>().0 {
+            for (value, &scale) in row.iter_mut().zip(&scales) {
+                *value *= scale;
+            }
+        }
+        let mut options = LogisticOptions::default();
+        options.solver.max_step = max_step;
+        let fit = LogisticData::new(
+            MatrixView::from_row_major(&scaled_x, separation::N, separation::P).unwrap(),
+        )
+        .unwrap()
+        .model(separation::Y)
+        .options(options)
+        .fit()
+        .unwrap();
+        assert_eq!(
+            fit.status(),
+            FitStatus::Converged,
+            "scales={scales:?} iterations={}",
+            fit.iterations()
+        );
+        let unscaled: Vec<f64> = fit
+            .coefficients()
+            .iter()
+            .zip(&scales)
+            .map(|(&b, &s)| b * s)
+            .collect();
+        assert_close(&unscaled, reference.coefficients(), 1e-5);
+        assert_close(&[fit.intercept()], &[reference.intercept()], 1e-5);
+    }
+}

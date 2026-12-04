@@ -874,6 +874,7 @@ impl<'a> LogisticObjective<'a> {
             }
             return Ok(IterationQuantities {
                 log_likelihood,
+                log_likelihood_scale: log_likelihood.abs(),
                 modified_score,
                 step_matrix: information,
                 information: None,
@@ -886,58 +887,65 @@ impl<'a> LogisticObjective<'a> {
         // The first two arms fill
         // `residual = sample_weight * (y - p) + 2*penalty_weight*h * (0.5 - p)`. They then add
         // `X.T @ residual` to the modified score.
-        let (log_determinant, augmented_count) = match cholesky_factor_logdet(&information) {
-            Ok(cholesky) if cholesky.minimum_relative_pivot > cholesky_tolerance => {
-                let mut augmented_count = 0;
-                for rows in blocks {
-                    let block_len = rows.end - rows.start;
-                    let x_block = design.subrows(rows.start, block_len);
-                    let h = &mut h[rows.clone()];
-                    // The hat diagonal is
-                    // `h_i = w_i * x_i @ inv_fisher @ x_i = w_i * |L^-1 x_i|^2`.
-                    cholesky.quadratic_form_rows(x_block, h, matrix_scratch);
-                    // Zero-weight rows have `h_i = 0`, so `J_S` never augments them.
-                    augmented_count += scale_hat(
-                        h,
-                        &w[rows.clone()],
-                        &sample_weight[rows.clone()],
-                        augmentation_limit,
-                    );
+        let (log_determinant, log_determinant_scale, augmented_count) =
+            match cholesky_factor_logdet(&information) {
+                Ok(cholesky) if cholesky.minimum_relative_pivot > cholesky_tolerance => {
+                    let mut augmented_count = 0;
+                    for rows in blocks {
+                        let block_len = rows.end - rows.start;
+                        let x_block = design.subrows(rows.start, block_len);
+                        let h = &mut h[rows.clone()];
+                        // The hat diagonal is
+                        // `h_i = w_i * x_i @ inv_fisher @ x_i = w_i * |L^-1 x_i|^2`.
+                        cholesky.quadratic_form_rows(x_block, h, matrix_scratch);
+                        // Zero-weight rows have `h_i = 0`, so `J_S` never augments them.
+                        augmented_count += scale_hat(
+                            h,
+                            &w[rows.clone()],
+                            &sample_weight[rows.clone()],
+                            augmentation_limit,
+                        );
+                        fill_residual(
+                            &mut residual[..block_len],
+                            &sample_weight[rows.clone()],
+                            &response[rows.clone()],
+                            &y_minus_p[rows.clone()],
+                            h,
+                            penalty_scale,
+                        );
+                        add_transpose_mul_vec(x_block, &residual[..block_len], &mut modified_score);
+                    }
+                    (
+                        cholesky.log_determinant,
+                        cholesky.log_determinant_scale,
+                        augmented_count,
+                    )
+                },
+                Ok(_) | Err(Error::NotPositiveDefinite) => {
+                    design_check.run(design, sample_weight)?;
+                    let weighted_design = scale_rows_sqrt(design, w);
+                    // A zero limit augments every row with `h_i > 0`, making the QR fallback step
+                    // matrix `J`.
+                    augmentation_limit = 0.0;
+                    let (log_determinant, log_determinant_scale) =
+                        pivoted_qr_hat_logdet(&weighted_design, h)?;
+                    // Reuse `weights` for the full-length residual: `weighted_design` already consumed
+                    // the Fisher weights, and the `all_rows` branch below overwrites `weights` anyway.
+                    weights.resize(n, 0.0);
                     fill_residual(
-                        &mut residual[..block_len],
-                        &sample_weight[rows.clone()],
-                        &response[rows.clone()],
-                        &y_minus_p[rows.clone()],
+                        weights,
+                        sample_weight,
+                        response,
+                        y_minus_p,
                         h,
                         penalty_scale,
                     );
-                    add_transpose_mul_vec(x_block, &residual[..block_len], &mut modified_score);
-                }
-                (cholesky.log_determinant, augmented_count)
-            },
-            Ok(_) | Err(Error::NotPositiveDefinite) => {
-                design_check.run(design, sample_weight)?;
-                let weighted_design = scale_rows_sqrt(design, w);
-                // A zero limit augments every row with `h_i > 0`, making the QR fallback step
-                // matrix `J`.
-                augmentation_limit = 0.0;
-                let log_determinant = pivoted_qr_hat_logdet(&weighted_design, h)?;
-                // Reuse `weights` for the full-length residual: `weighted_design` already consumed
-                // the Fisher weights, and the `all_rows` branch below overwrites `weights` anyway.
-                weights.resize(n, 0.0);
-                fill_residual(
-                    weights,
-                    sample_weight,
-                    response,
-                    y_minus_p,
-                    h,
-                    penalty_scale,
-                );
-                add_transpose_mul_vec(design.as_ref(), weights, &mut modified_score);
-                (log_determinant, n)
-            },
-            Err(error) => return Err(error),
-        };
+                    add_transpose_mul_vec(design.as_ref(), weights, &mut modified_score);
+                    (log_determinant, log_determinant_scale, n)
+                },
+                Err(error) => return Err(error),
+            };
+        let log_likelihood_scale = log_likelihood.abs() + penalty_weight * log_determinant_scale;
         let log_likelihood = log_likelihood + penalty_weight * log_determinant;
 
         // `J_S` adds `penalty_scale * h[i]` to `sample_weight[i]` on rows where
@@ -976,6 +984,7 @@ impl<'a> LogisticObjective<'a> {
 
         Ok(IterationQuantities {
             log_likelihood,
+            log_likelihood_scale,
             modified_score,
             step_matrix,
             information,

@@ -237,6 +237,7 @@ fn constrained_lrt(
         let quantities = compute_quantities(&beta_full)?;
         Ok(IterationQuantities {
             log_likelihood: quantities.log_likelihood,
+            log_likelihood_scale: quantities.log_likelihood_scale,
             modified_score: free_indices
                 .iter()
                 .map(|&j| quantities.modified_score[j])
