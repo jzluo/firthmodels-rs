@@ -152,10 +152,15 @@ pub(crate) fn newton_raphson(
             .zip(&delta)
             .map(|(s, d)| 0.5 * s * d)
             .sum();
-        #[expect(clippy::float_cmp)]
-        let unresolvable = predicted_gain > 0.0
-            && quantities.log_likelihood + predicted_gain == quantities.log_likelihood;
-        let skip_line_search = max_delta < options.step_tolerance && unresolvable;
+        // Near the optimum, both the expected gain and the observed change in log-likelihood can
+        // fall within floating-point evaluation noise (~8 to 16 ULPs of `|log_likelihood|`). When a
+        // small ascent step (`max_delta < step_tolerance`) has predicted gain within that noise
+        // floor, accept the full step as long as any observed decrease is also within that floor.
+        let rounding_error = 8.0 * f64::EPSILON * quantities.log_likelihood.abs();
+        let allow_rounding_dip = max_delta < options.step_tolerance
+            && quantities.log_likelihood.is_finite()
+            && predicted_gain > 0.0
+            && predicted_gain <= rounding_error;
 
         let cancelled = quantities.step_matrix_cancelled();
         let score_converged = max_score < options.gradient_tolerance;
@@ -200,8 +205,9 @@ pub(crate) fn newton_raphson(
         // log-likelihood.
         let mut beta_new: Vec<f64> = beta.iter().zip(&delta).map(|(b, d)| b + d).collect();
         if let Ok(quantities_new) = compute_quantities(&beta_new)
-            && (skip_line_search
-                || quantities_new.log_likelihood >= quantities.log_likelihood
+            && (quantities_new.log_likelihood >= quantities.log_likelihood
+                || (allow_rounding_dip
+                    && quantities.log_likelihood - quantities_new.log_likelihood <= rounding_error)
                 || options.max_half_steps == 0)
         {
             beta = beta_new;
@@ -350,6 +356,96 @@ mod tests {
         .unwrap();
         assert_eq!(result.status, FitStatus::Converged);
         assert_eq!(result.beta, vec![1e-6]);
+    }
+
+    #[test]
+    fn rounding_noise_step_accepted_immediately_and_large_loss_rejected() {
+        // At ll = -1e6, 8 * EPSILON * |ll| ~= 1.78e-9 (~15 ULP).
+        // With score = 1.5e-5 and I = 1, predicted_gain = 1.125e-10 (~1 ULP > 0.5 ULP), so
+        // `ll + predicted_gain != ll`, yet both the gain and a 1e-9 dip are within rounding error.
+        // A 1e-6 loss exceeds rounding error and must still be rejected.
+        for (loss, expected_status, expected_beta, expected_evals) in [
+            (1e-9, FitStatus::Converged, 1.5e-5, 2),
+            (1e-6, FitStatus::StepHalvingFailed, 0.0, 7),
+        ] {
+            let mut evals = 0;
+            let result = newton_raphson(
+                NewtonOptions {
+                    max_iterations: 5,
+                    max_step: 5.0,
+                    max_half_steps: 5,
+                    gradient_tolerance: 1e-8,
+                    step_tolerance: 1e-3,
+                    decrement_tolerance: 0.0,
+                },
+                vec![0.0],
+                |beta| {
+                    evals += 1;
+                    Ok(IterationQuantities {
+                        log_likelihood: if beta[0] == 0.0 { -1e6 } else { -1e6 - loss },
+                        modified_score: vec![1.5e-5 - beta[0]],
+                        step_matrix: Mat::identity(1, 1),
+                        information: None,
+                        gram_diagonal: None,
+                    })
+                },
+            )
+            .unwrap();
+            assert_eq!(result.status, expected_status);
+            assert_eq!(result.beta, vec![expected_beta]);
+            assert_eq!(evals, expected_evals);
+        }
+
+        // If predicted_gain itself exceeds rounding error (here 0.5 * 1e-4^2 * 1e4 = 5e-5 >> 1.78e-9),
+        // even a 1e-9 dip is not excused as rounding noise.
+        let large_gain = newton_raphson(
+            NewtonOptions {
+                max_iterations: 5,
+                max_step: 5.0,
+                max_half_steps: 2,
+                gradient_tolerance: 1e-8,
+                step_tolerance: 1e-3,
+                decrement_tolerance: 0.0,
+            },
+            vec![0.0],
+            |beta| {
+                Ok(IterationQuantities {
+                    log_likelihood: if beta[0] == 0.0 { -1e6 } else { -1e6 - 1e-9 },
+                    modified_score: vec![1.0 - 1e4 * beta[0]],
+                    step_matrix: mat![[1e4]],
+                    information: None,
+                    gram_diagonal: None,
+                })
+            },
+        )
+        .unwrap();
+        assert_eq!(large_gain.status, FitStatus::StepHalvingFailed);
+        assert_eq!(large_gain.beta, vec![0.0]);
+
+        // A non-ascent step (predicted_gain <= 0) is never excused as rounding noise.
+        let descent = newton_raphson(
+            NewtonOptions {
+                max_iterations: 5,
+                max_step: 5.0,
+                max_half_steps: 2,
+                gradient_tolerance: 1e-8,
+                step_tolerance: 1e-3,
+                decrement_tolerance: 0.0,
+            },
+            vec![0.0],
+            |beta| {
+                Ok(IterationQuantities {
+                    log_likelihood: if beta[0] == 0.0 { -1e6 } else { -1e6 - 1e-10 },
+                    modified_score: vec![1e-5],
+                    step_matrix: mat![[-1.0]],
+                    information: None,
+                    gram_diagonal: None,
+                })
+            },
+        )
+        .unwrap();
+        assert_eq!(descent.status, FitStatus::StepHalvingFailed);
+        assert_eq!(descent.beta, vec![0.0]);
     }
 
     #[test]
