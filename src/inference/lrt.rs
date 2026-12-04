@@ -244,7 +244,11 @@ fn constrained_lrt(
             step_matrix: Mat::from_fn(n_free, n_free, |i, j| {
                 quantities.step_matrix[(free_indices[i], free_indices[j])]
             }),
-            information: None,
+            information: quantities.information.as_ref().map(|info| {
+                Mat::from_fn(n_free, n_free, |i, j| {
+                    info[(free_indices[i], free_indices[j])]
+                })
+            }),
             gram_diagonal: quantities
                 .gram_diagonal
                 .as_ref()

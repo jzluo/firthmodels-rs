@@ -44,7 +44,7 @@ macro_rules! with_const_k {
 ///
 /// The [`Default`] implementation uses Firth's penalty (`penalty_weight = 0.5`) with
 /// `max_iterations = 50`, `max_step = 5.0`, `max_half_steps = 5`,
-/// `gradient_tolerance = 1e-4`, and `step_tolerance = 1e-6`.
+/// `gradient_tolerance = 1e-4`, `step_tolerance = 1e-6`, and `decrement_tolerance = 0.0`.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct CoxOptions {
     /// Weight of the Jeffreys-prior penalty term. Defaults to `0.5` for Firth's penalty; set to
@@ -63,6 +63,7 @@ impl Default for CoxOptions {
                 max_half_steps: 5,
                 gradient_tolerance: 1e-4,
                 step_tolerance: 1e-6,
+                decrement_tolerance: 0.0,
             },
         }
     }
@@ -104,14 +105,16 @@ impl CoxData {
 
     /// Creates a Cox proportional hazards model for this data.
     ///
-    /// Defaults to unit weights, zero offsets, and [`CoxOptions::default()`]; configure them with
-    /// [`sample_weight`](CoxModel::sample_weight), [`offset`](CoxModel::offset), and
+    /// Defaults to unit weights, zero offsets, zero starting parameters, and
+    /// [`CoxOptions::default()`]; configure them with [`sample_weight`](CoxModel::sample_weight),
+    /// [`offset`](CoxModel::offset), [`initial_parameters`](CoxModel::initial_parameters), and
     /// [`options`](CoxModel::options).
     pub fn model(&self) -> CoxModel<'_> {
         CoxModel {
             data: self,
             sample_weight: None,
             offset: None,
+            initial_parameters: None,
             options: CoxOptions::default(),
         }
     }
@@ -171,6 +174,7 @@ pub struct CoxModel<'a> {
     data: &'a CoxData,
     sample_weight: Option<&'a [f64]>,
     offset: Option<&'a [f64]>,
+    initial_parameters: Option<&'a [f64]>,
     options: CoxOptions,
 }
 
@@ -192,6 +196,14 @@ impl<'a> CoxModel<'a> {
         self
     }
 
+    /// Sets starting coefficient values for the Newton-Raphson solver instead of zeros.
+    ///
+    /// Entries must match the order of [`CoxFit::coefficients`].
+    pub fn initial_parameters(mut self, initial_parameters: &'a [f64]) -> Self {
+        self.initial_parameters = Some(initial_parameters);
+        self
+    }
+
     pub fn options(mut self, options: CoxOptions) -> Self {
         self.options = options;
         self
@@ -205,8 +217,9 @@ impl<'a> CoxModel<'a> {
     /// # Errors
     ///
     /// Returns [`Error::InvalidDimensions`] if `sample_weight` or `offset` does not have one entry
-    /// per original input row. Returns [`Error::InvalidInput`] if an option is out of range, if
-    /// any weight is negative or non-finite, if any offset is non-finite, or if there are no
+    /// per original input row, or if `initial_parameters` does not have one entry per feature.
+    /// Returns [`Error::InvalidInput`] if an option is out of range, if any weight is negative or
+    /// non-finite, if any offset or initial parameter is non-finite, or if there are no
     /// positive-weight events. Returns [`Error::RankDeficient`] when a linear combination of the
     /// feature columns is constant over the positive-weight rows (for example, a full set of
     /// indicator columns summing to one), since the partial likelihood does not identify such
@@ -218,11 +231,15 @@ impl<'a> CoxModel<'a> {
         validate_penalty_weight(options.penalty_weight)?;
 
         let data = &*self.data.inner;
+        let beta_start = validate_optional_vector(
+            self.initial_parameters,
+            data.n_features(),
+            0.0,
+            "initial_parameters",
+        )?;
         let inputs = CaseInputs::new(data, self.sample_weight, self.offset)?;
         let mut objective = CoxObjective::new(data, &inputs, options.penalty_weight);
-        let result = newton_raphson(options.solver, vec![0.0; data.n_features()], |beta| {
-            objective.evaluate(beta)
-        })?;
+        let result = newton_raphson(options.solver, beta_start, |beta| objective.evaluate(beta))?;
         let estimate = Estimate::new(result);
 
         // The solver's last evaluation is at the accepted beta unless step halving failed.
@@ -260,6 +277,10 @@ impl fmt::Debug for CoxModel<'_> {
             .field("data", self.data)
             .field("sample_weight_len", &self.sample_weight.map(<[f64]>::len))
             .field("offset_len", &self.offset.map(<[f64]>::len))
+            .field(
+                "initial_parameters_len",
+                &self.initial_parameters.map(<[f64]>::len),
+            )
             .field("options", &self.options)
             .finish_non_exhaustive()
     }
@@ -289,6 +310,7 @@ impl fmt::Debug for CoxFit {
             .field("coefficients", &self.estimate.beta)
             .field("standard_errors", &self.estimate.standard_errors)
             .field("log_likelihood", &self.estimate.log_likelihood)
+            .field("newton_decrement", &self.estimate.newton_decrement)
             .field("status", &self.estimate.status)
             .field("iterations", &self.estimate.iterations)
             .field("data", &self.data)
@@ -381,6 +403,17 @@ impl CoxFit {
     #[must_use]
     pub fn status(&self) -> FitStatus {
         self.estimate.status
+    }
+
+    /// Newton decrement `sqrt(U' I^-1 U)` at the final iterate, where `U` is the modified score
+    /// and `I` is the Fisher information.
+    ///
+    /// Populated even when [`status`](Self::status) is not [`FitStatus::Converged`]. Returns
+    /// `None` if `I` is not positive definite, has lost precision to cancellation, or if `U` is
+    /// not finite.
+    #[must_use]
+    pub fn newton_decrement(&self) -> Option<f64> {
+        self.estimate.newton_decrement
     }
 
     /// Unique event times in ascending order.

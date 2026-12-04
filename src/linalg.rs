@@ -7,19 +7,52 @@ use faer::linalg::triangular_solve::{
     solve_lower_triangular_in_place, solve_upper_triangular_in_place,
 };
 use faer::reborrow::{Reborrow, ReborrowMut};
-use faer::{Accum, ColMut, Mat, MatMut, MatRef, Par, Spec};
+use faer::{Accum, ColMut, ColRef, Mat, MatMut, MatRef, Par, Spec};
 use fearless_simd::{Level, dispatch, prelude::*};
 
 use crate::{Error, Result};
 
 /// Solves a symmetric positive-definite linear system using a Cholesky factorization.
 pub(crate) fn spd_solve(matrix: &Mat<f64>, rhs: &[f64]) -> Result<Vec<f64>> {
+    spd_solve_with_decrement(matrix, rhs).map(|(solution, _)| solution)
+}
+
+/// Solves `matrix @ x = rhs` for a symmetric positive-definite `matrix`, returning `(x, decrement)`
+/// where `decrement` is `||L^-1 rhs||_2 = sqrt(rhs' matrix^-1 rhs)` when finite.
+pub(crate) fn spd_solve_with_decrement(
+    matrix: &Mat<f64>,
+    rhs: &[f64],
+) -> Result<(Vec<f64>, Option<f64>)> {
     let lower = cholesky_factor_logdet(matrix)?.lower;
     let mut solution = rhs.to_vec();
-    let mut column = ColMut::from_slice_mut(&mut solution).as_mat_mut();
-    solve_lower_triangular_in_place(lower.as_ref(), column.rb_mut(), Par::Seq);
-    solve_upper_triangular_in_place(lower.transpose(), column, Par::Seq);
-    Ok(solution)
+    solve_lower_triangular_in_place(
+        lower.as_ref(),
+        ColMut::from_slice_mut(&mut solution).as_mat_mut(),
+        Par::Seq,
+    );
+    let decrement = finite_l2_norm(&solution);
+    solve_upper_triangular_in_place(
+        lower.transpose(),
+        ColMut::from_slice_mut(&mut solution).as_mat_mut(),
+        Par::Seq,
+    );
+    Ok((solution, decrement))
+}
+
+/// Computes `sqrt(rhs' matrix^-1 rhs)` for a symmetric positive-definite `matrix`, returning `None`
+/// if `matrix` is not positive definite or if `rhs` or the solve is not finite.
+pub(crate) fn spd_quadratic_form_sqrt(matrix: &Mat<f64>, rhs: &[f64]) -> Option<f64> {
+    cholesky_factor_logdet(matrix)
+        .ok()?
+        .inverse_quadratic_form_sqrt(rhs)
+}
+
+fn finite_l2_norm(values: &[f64]) -> Option<f64> {
+    if values.iter().any(|value| !value.is_finite()) {
+        return None;
+    }
+    let norm = ColRef::from_slice(values).norm_l2();
+    norm.is_finite().then_some(norm)
 }
 
 /// Result of `cholesky_inverse_logdet` and `pivoted_cholesky_inverse_logdet`.
@@ -101,7 +134,7 @@ impl MatrixScratch {
 }
 
 impl CholeskyFactor {
-    fn inverse(&self) -> Mat<f64> {
+    pub(crate) fn inverse(&self) -> Mat<f64> {
         let n = self.lower.nrows();
         let mut out = Mat::zeros(n, n);
         let mut scratch = MemBuffer::new(llt::inverse::inverse_scratch::<f64>(n, Par::Seq));
@@ -113,6 +146,19 @@ impl CholeskyFactor {
         );
         copy_lower_to_upper(&mut out);
         out
+    }
+
+    /// Computes `sqrt(rhs' A^-1 rhs)` from the Cholesky factor `L` (`A = L L'`) as
+    /// `||L^-1 rhs||_2`, returning `None` if `rhs` or the solve is not finite.
+    pub(crate) fn inverse_quadratic_form_sqrt(&self, rhs: &[f64]) -> Option<f64> {
+        debug_assert_eq!(rhs.len(), self.lower.nrows());
+        if rhs.iter().any(|value| !value.is_finite()) {
+            return None;
+        }
+        let mut solved = rhs.to_vec();
+        let column = ColMut::from_slice_mut(&mut solved).as_mat_mut();
+        solve_lower_triangular_in_place(self.lower.as_ref(), column, Par::Seq);
+        finite_l2_norm(&solved)
     }
 
     /// Computes the squared norm of `L^-1 @ x[i, :].T` for each row of `x`.
@@ -1277,5 +1323,42 @@ mod tests {
             assert!(scratch.packed.len() * 8 <= MATRIX_SCRATCH_BYTES);
             assert!(scratch.product.capacity() * 8 <= MATRIX_SCRATCH_BYTES);
         }
+    }
+
+    #[test]
+    fn spd_solve_with_decrement_matches_explicit_quadratic_form() {
+        let matrix = mat![[4.0, 1.0, -0.5], [1.0, 3.0, 0.75], [-0.5, 0.75, 2.5]];
+        let rhs = [1.5, -2.0, 0.5];
+        let (solution, decrement) = spd_solve_with_decrement(&matrix, &rhs).unwrap();
+        let expected_solution = spd_solve(&matrix, &rhs).unwrap();
+        let inverse = cholesky_inverse_logdet(&matrix).unwrap().inverse;
+        let quad_form: f64 = (0..3)
+            .map(|i| {
+                (0..3)
+                    .map(|j| rhs[i] * inverse[(i, j)] * rhs[j])
+                    .sum::<f64>()
+            })
+            .sum();
+        let expected_decrement = quad_form.sqrt();
+
+        for (actual, expected) in solution.iter().zip(&expected_solution) {
+            assert!((actual - expected).abs() < 1e-14);
+        }
+        assert!((decrement.unwrap() - expected_decrement).abs() < 1e-14);
+        assert!(
+            (spd_quadratic_form_sqrt(&matrix, &rhs).unwrap() - expected_decrement).abs() < 1e-14
+        );
+
+        assert_eq!(spd_quadratic_form_sqrt(&matrix, &[0.0; 3]), Some(0.0));
+        assert_eq!(
+            spd_quadratic_form_sqrt(&matrix, &[f64::NAN, 0.0, 0.0]),
+            None
+        );
+        assert_eq!(
+            spd_quadratic_form_sqrt(&matrix, &[f64::INFINITY, 0.0, 0.0]),
+            None
+        );
+        let singular = mat![[1.0, 1.0], [1.0, 1.0]];
+        assert_eq!(spd_quadratic_form_sqrt(&singular, &[1.0, 1.0]), None);
     }
 }

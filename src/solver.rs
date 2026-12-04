@@ -1,7 +1,9 @@
 //! Newton-Raphson solver.
 use faer::{ColRef, Mat};
 
-use crate::linalg::{has_cancelled_direction, least_squares, spd_solve};
+use crate::linalg::{
+    has_cancelled_direction, least_squares, spd_quadratic_form_sqrt, spd_solve_with_decrement,
+};
 use crate::{Error, Result};
 
 /// Controls for the Newton-Raphson solver.
@@ -21,6 +23,13 @@ pub struct NewtonOptions {
     /// Convergence tolerance on the largest absolute coefficient change in a Newton step (`xtol`
     /// in scipy).
     pub step_tolerance: f64,
+    /// Convergence tolerance on the Newton decrement `sqrt(U' I^-1 U)`, where `U` is the modified
+    /// score and `I` is the Fisher information.
+    ///
+    /// Convergence occurs when the largest absolute step is below `step_tolerance` and either the
+    /// largest absolute score is below `gradient_tolerance` or the Newton decrement is below
+    /// `decrement_tolerance`. Set to `0.0` to disable.
+    pub decrement_tolerance: f64,
 }
 
 impl NewtonOptions {
@@ -43,6 +52,11 @@ impl NewtonOptions {
         if !self.step_tolerance.is_finite() || self.step_tolerance < 0.0 {
             return Err(Error::InvalidInput(
                 "step_tolerance must be finite and nonnegative".into(),
+            ));
+        }
+        if !self.decrement_tolerance.is_finite() || self.decrement_tolerance < 0.0 {
+            return Err(Error::InvalidInput(
+                "decrement_tolerance must be finite and nonnegative".into(),
             ));
         }
         Ok(())
@@ -88,10 +102,6 @@ impl IterationQuantities {
             .as_deref()
             .is_some_and(|diagonal| has_cancelled_direction(&self.step_matrix, diagonal))
     }
-
-    pub(crate) fn into_information(self) -> Mat<f64> {
-        self.information.unwrap_or(self.step_matrix)
-    }
 }
 
 #[derive(Debug, Clone)]
@@ -102,13 +112,18 @@ pub(crate) struct NewtonResult {
     pub(crate) status: FitStatus,
 }
 
-/// Solves with `spd_solve`, or with `least_squares` when the step matrix is not positive definite.
-fn solve_newton_step(step_matrix: &Mat<f64>, modified_score: &[f64]) -> Result<Vec<f64>> {
-    match spd_solve(step_matrix, modified_score) {
-        Ok(delta) => Ok(delta),
+/// Solves with `spd_solve_with_decrement`, or with `least_squares` when the step matrix is not
+/// positive definite. Returns `(delta, step_decrement)` where `step_decrement` is
+/// `Some(||L^-1 U||_2)` when the Cholesky solve succeeds.
+fn solve_newton_step(
+    step_matrix: &Mat<f64>,
+    modified_score: &[f64],
+) -> Result<(Vec<f64>, Option<f64>)> {
+    match spd_solve_with_decrement(step_matrix, modified_score) {
+        Ok(result) => Ok(result),
         Err(Error::NotPositiveDefinite) => {
             let delta = least_squares(step_matrix, ColRef::from_slice(modified_score).as_mat())?;
-            Ok(delta.col(0).iter().copied().collect())
+            Ok((delta.col(0).iter().copied().collect(), None))
         },
         Err(error) => Err(error),
     }
@@ -126,7 +141,8 @@ pub(crate) fn newton_raphson(
 
     // inclusive so that the loop checks convergence after the last update
     for iteration in 0..=options.max_iterations {
-        let mut delta = solve_newton_step(&quantities.step_matrix, &quantities.modified_score)?;
+        let (mut delta, step_decrement) =
+            solve_newton_step(&quantities.step_matrix, &quantities.modified_score)?;
         let max_score = max_abs(&quantities.modified_score);
         let max_delta = max_abs(&delta);
 
@@ -141,9 +157,25 @@ pub(crate) fn newton_raphson(
             && quantities.log_likelihood + predicted_gain == quantities.log_likelihood;
         let skip_line_search = max_delta < options.step_tolerance && unresolvable;
 
-        if max_score < options.gradient_tolerance
+        let cancelled = quantities.step_matrix_cancelled();
+        let score_converged = max_score < options.gradient_tolerance;
+        let decrement_converged = !score_converged
+            && options.decrement_tolerance > 0.0
             && max_delta < options.step_tolerance
-            && !quantities.step_matrix_cancelled()
+            && !cancelled
+            && {
+                let decrement = match &quantities.information {
+                    Some(information) => {
+                        spd_quadratic_form_sqrt(information, &quantities.modified_score)
+                    },
+                    None => step_decrement,
+                };
+                decrement.is_some_and(|value| value < options.decrement_tolerance)
+            };
+
+        if max_delta < options.step_tolerance
+            && !cancelled
+            && (score_converged || decrement_converged)
         {
             return Ok(NewtonResult {
                 beta,
@@ -233,6 +265,7 @@ mod tests {
             max_half_steps: 5,
             gradient_tolerance: 1e-6,
             step_tolerance: 1e-6,
+            decrement_tolerance: 0.0,
         };
         assert_eq!(good_options.validate(), Ok(()));
 
@@ -271,6 +304,19 @@ mod tests {
             infinite_step_tolerance.validate(),
             Err(Error::InvalidInput(_))
         ));
+
+        for bad in [-1e-6, f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+            let options = NewtonOptions {
+                decrement_tolerance: bad,
+                ..good_options
+            };
+            assert!(matches!(options.validate(), Err(Error::InvalidInput(_))));
+        }
+        let positive_decrement = NewtonOptions {
+            decrement_tolerance: 1e-4,
+            ..good_options
+        };
+        assert_eq!(positive_decrement.validate(), Ok(()));
     }
 
     #[test]
@@ -288,6 +334,7 @@ mod tests {
                 max_half_steps: 5,
                 gradient_tolerance: 1e-8,
                 step_tolerance: 1e-3,
+                decrement_tolerance: 0.0,
             },
             vec![0.0],
             |beta| {
@@ -314,6 +361,7 @@ mod tests {
                 max_half_steps: 0,
                 gradient_tolerance: 0.0,
                 step_tolerance: 0.0,
+                decrement_tolerance: 0.0,
             },
             vec![0.0; 2],
             |_| {
@@ -350,6 +398,7 @@ mod tests {
                     max_half_steps,
                     gradient_tolerance: 1e-8,
                     step_tolerance: 1e-8,
+                    decrement_tolerance: 0.0,
                 },
                 vec![0.0],
                 |beta| {
@@ -383,6 +432,7 @@ mod tests {
                 max_half_steps: 2,
                 gradient_tolerance: 0.0,
                 step_tolerance: 0.0,
+                decrement_tolerance: 0.0,
             },
             vec![0.0],
             |beta| {
@@ -399,5 +449,147 @@ mod tests {
         assert_eq!(result.status, FitStatus::StepHalvingFailed);
         assert_eq!(result.beta, vec![0.0]);
         assert_eq!(result.quantities.log_likelihood, 0.0_f64);
+    }
+
+    #[test]
+    fn decrement_tolerance_converges_when_gradient_exceeds_gtol() {
+        // Large curvature (I = 1e6): score = 0.5 exceeds gtol = 1e-8, but step = 5e-7 < xtol
+        // and decrement = 0.5 / 1e3 = 5e-4 < decrement_tolerance = 1e-3.
+        let mut evals = 0;
+        let result = newton_raphson(
+            NewtonOptions {
+                max_iterations: 5,
+                max_step: 5.0,
+                max_half_steps: 5,
+                gradient_tolerance: 1e-8,
+                step_tolerance: 1e-4,
+                decrement_tolerance: 1e-3,
+            },
+            vec![0.0],
+            |_| {
+                evals += 1;
+                Ok(IterationQuantities {
+                    log_likelihood: -1e5,
+                    modified_score: vec![0.5],
+                    step_matrix: mat![[1e6]],
+                    information: None,
+                    gram_diagonal: None,
+                })
+            },
+        )
+        .unwrap();
+        assert_eq!(result.status, FitStatus::Converged);
+        assert_eq!(result.iterations, 0);
+        assert_eq!(evals, 1);
+    }
+
+    #[test]
+    fn decrement_tolerance_requires_step_below_xtol() {
+        // Models unpenalized separation: score = 1e-8 and I = 1e-8 give a tiny decrement
+        // (1e-4 < 1e-3), but delta = 1.0 exceeds xtol = 1e-4, so the solver must not converge.
+        let result = newton_raphson(
+            NewtonOptions {
+                max_iterations: 1,
+                max_step: 5.0,
+                max_half_steps: 0,
+                gradient_tolerance: 0.0,
+                step_tolerance: 1e-4,
+                decrement_tolerance: 1e-3,
+            },
+            vec![0.0],
+            |_| {
+                Ok(IterationQuantities {
+                    log_likelihood: 0.0,
+                    modified_score: vec![1e-8],
+                    step_matrix: mat![[1e-8]],
+                    information: None,
+                    gram_diagonal: None,
+                })
+            },
+        )
+        .unwrap();
+        assert_eq!(result.status, FitStatus::MaximumIterations);
+    }
+
+    #[test]
+    fn decrement_tolerance_uses_information_not_step_matrix() {
+        // step_matrix = 100, information = 1, score = 5e-4:
+        // delta = 5e-6 < xtol = 1e-4, and step-matrix decrement = 5e-5 < 1e-4,
+        // but true Fisher decrement = 5e-4 > 1e-4.
+        let run = |decrement_tolerance| {
+            newton_raphson(
+                NewtonOptions {
+                    max_iterations: 1,
+                    max_step: 5.0,
+                    max_half_steps: 0,
+                    gradient_tolerance: 0.0,
+                    step_tolerance: 1e-4,
+                    decrement_tolerance,
+                },
+                vec![0.0],
+                |_| {
+                    Ok(IterationQuantities {
+                        log_likelihood: 0.0,
+                        modified_score: vec![5e-4],
+                        step_matrix: mat![[100.0]],
+                        information: Some(mat![[1.0]]),
+                        gram_diagonal: None,
+                    })
+                },
+            )
+            .unwrap()
+        };
+        assert_eq!(run(1e-4).status, FitStatus::MaximumIterations);
+        assert_eq!(run(1e-3).status, FitStatus::Converged);
+    }
+
+    #[test]
+    fn decrement_tolerance_ignores_singular_or_cancelled_information() {
+        let base_options = NewtonOptions {
+            max_iterations: 1,
+            max_step: 5.0,
+            max_half_steps: 0,
+            gradient_tolerance: 0.0,
+            step_tolerance: 1.0,
+            decrement_tolerance: 1.0,
+        };
+        // Singular step matrix falls back to least squares, so decrement is unavailable.
+        let singular_step = newton_raphson(base_options, vec![0.0; 2], |_| {
+            Ok(IterationQuantities {
+                log_likelihood: 0.0,
+                modified_score: vec![1e-6, 1e-6],
+                step_matrix: mat![[1.0, 1.0], [1.0, 1.0]],
+                information: None,
+                gram_diagonal: None,
+            })
+        })
+        .unwrap();
+        assert_eq!(singular_step.status, FitStatus::MaximumIterations);
+
+        // Singular Fisher information with SPD step matrix must not converge via decrement.
+        let singular_info = newton_raphson(base_options, vec![0.0; 2], |_| {
+            Ok(IterationQuantities {
+                log_likelihood: 0.0,
+                modified_score: vec![1e-6, 1e-6],
+                step_matrix: mat![[2.0, 1.0], [1.0, 2.0]],
+                information: Some(mat![[1.0, 1.0], [1.0, 1.0]]),
+                gram_diagonal: None,
+            })
+        })
+        .unwrap();
+        assert_eq!(singular_info.status, FitStatus::MaximumIterations);
+
+        // Cancelled information matrix must not converge via decrement.
+        let cancelled = newton_raphson(base_options, vec![0.0], |_| {
+            Ok(IterationQuantities {
+                log_likelihood: 0.0,
+                modified_score: vec![1e-12],
+                step_matrix: mat![[1e-17]],
+                information: None,
+                gram_diagonal: Some(vec![1.0]),
+            })
+        })
+        .unwrap();
+        assert_eq!(cancelled.status, FitStatus::MaximumIterations);
     }
 }

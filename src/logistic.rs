@@ -23,7 +23,7 @@ use crate::{Error, MatrixView, Result};
 ///
 /// The [`Default`] implementation uses Firth's penalty (`penalty_weight = 0.5`) with
 /// `max_iterations = 25`, `max_step = 5.0`, `max_half_steps = 25`,
-/// `gradient_tolerance = 1e-4`, and `step_tolerance = 1e-4`.
+/// `gradient_tolerance = 1e-4`, `step_tolerance = 1e-4`, and `decrement_tolerance = 0.0`.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct LogisticOptions {
     /// Weight of the Jeffreys-prior penalty term. Defaults to `0.5` for Firth's penalty; set to
@@ -42,6 +42,7 @@ impl Default for LogisticOptions {
                 max_half_steps: 25,
                 gradient_tolerance: 1e-4,
                 step_tolerance: 1e-4,
+                decrement_tolerance: 0.0,
             },
         }
     }
@@ -125,15 +126,18 @@ impl LogisticData {
 
     /// Creates a logistic regression model for `response` (`0.0` or `1.0`) on this design.
     ///
-    /// Defaults to unit weights, zero offsets, and [`LogisticOptions::default()`]; configure them
-    /// with [`sample_weight`](LogisticModel::sample_weight), [`offset`](LogisticModel::offset),
-    /// and [`options`](LogisticModel::options).
+    /// Defaults to unit weights, zero offsets, zero starting parameters, and
+    /// [`LogisticOptions::default()`]; configure them with
+    /// [`sample_weight`](LogisticModel::sample_weight), [`offset`](LogisticModel::offset),
+    /// [`initial_parameters`](LogisticModel::initial_parameters), and
+    /// [`options`](LogisticModel::options).
     pub fn model<'a>(&'a self, response: &'a [f64]) -> LogisticModel<'a> {
         LogisticModel {
             data: self,
             response,
             sample_weight: None,
             offset: None,
+            initial_parameters: None,
             options: LogisticOptions::default(),
         }
     }
@@ -186,6 +190,7 @@ pub struct LogisticModel<'a> {
     response: &'a [f64],
     sample_weight: Option<&'a [f64]>,
     offset: Option<&'a [f64]>,
+    initial_parameters: Option<&'a [f64]>,
     options: LogisticOptions,
 }
 
@@ -206,6 +211,15 @@ impl<'a> LogisticModel<'a> {
         self
     }
 
+    /// Sets starting parameter values for the Newton-Raphson solver instead of zeros.
+    ///
+    /// Entries must match the order of [`LogisticFit::parameters`]: feature coefficients, followed
+    /// by the intercept when [`LogisticData::has_intercept`] is `true`.
+    pub fn initial_parameters(mut self, initial_parameters: &'a [f64]) -> Self {
+        self.initial_parameters = Some(initial_parameters);
+        self
+    }
+
     pub fn options(mut self, options: LogisticOptions) -> Self {
         self.options = options;
         self
@@ -219,18 +233,19 @@ impl<'a> LogisticModel<'a> {
     /// # Errors
     ///
     /// Returns [`Error::InvalidDimensions`] for mismatched lengths or fewer positive-weight rows
-    /// than parameters. Returns [`Error::InvalidInput`] for invalid responses, weights, offsets, or
-    /// options, or when either class (`0.0` or `1.0`) has no positive-weight rows. Returns
-    /// [`Error::RankDeficient`] or [`Error::IllConditionedDesign`] if the positive-weight rows of
-    /// the design are numerically rank deficient or ill-conditioned (checked lazily when the Fisher
-    /// information becomes nearly singular). Returns a numerical error if factorization fails at
-    /// the starting coefficients or while computing a Newton step.
+    /// than parameters. Returns [`Error::InvalidInput`] for invalid responses, weights, offsets,
+    /// initial parameters, or options, or when either class (`0.0` or `1.0`) has no
+    /// positive-weight rows. Returns [`Error::RankDeficient`] or [`Error::IllConditionedDesign`]
+    /// if the positive-weight rows of the design are numerically rank deficient or ill-conditioned
+    /// (checked lazily when the Fisher information becomes nearly singular). Returns a numerical
+    /// error if factorization fails at the starting coefficients or while computing a Newton step.
     pub fn fit(self) -> Result<LogisticFit> {
         let Self {
             data,
             response,
             sample_weight,
             offset,
+            initial_parameters,
             options,
         } = self;
         let design = &data.inner.design;
@@ -253,6 +268,8 @@ impl<'a> LogisticModel<'a> {
         let sample_weight = validate_optional_vector(sample_weight, nrows, 1.0, "sample_weight")?;
         validate_nonnegative_weights(&sample_weight)?;
         let offset = validate_optional_vector(offset, nrows, 0.0, "offset")?;
+        let beta_start =
+            validate_optional_vector(initial_parameters, k, 0.0, "initial_parameters")?;
 
         #[expect(clippy::float_cmp)]
         for class in [0.0, 1.0] {
@@ -279,9 +296,7 @@ impl<'a> LogisticModel<'a> {
             options.penalty_weight,
             &design_checked,
         );
-        let result = newton_raphson(options.solver, vec![0.0; k], |beta| {
-            objective.evaluate(beta)
-        })?;
+        let result = newton_raphson(options.solver, beta_start, |beta| objective.evaluate(beta))?;
         objective.design_check.failure()?;
 
         Ok(LogisticFit {
@@ -303,6 +318,10 @@ impl fmt::Debug for LogisticModel<'_> {
             .field("data", self.data)
             .field("sample_weight_len", &self.sample_weight.map(<[f64]>::len))
             .field("offset_len", &self.offset.map(<[f64]>::len))
+            .field(
+                "initial_parameters_len",
+                &self.initial_parameters.map(<[f64]>::len),
+            )
             .field("options", &self.options)
             .finish_non_exhaustive()
     }
@@ -332,6 +351,7 @@ impl fmt::Debug for LogisticFit {
             .field("parameters", &self.estimate.beta)
             .field("standard_errors", &self.estimate.standard_errors)
             .field("log_likelihood", &self.estimate.log_likelihood)
+            .field("newton_decrement", &self.estimate.newton_decrement)
             .field("status", &self.estimate.status)
             .field("iterations", &self.estimate.iterations)
             .field("data", &self.data)
@@ -448,6 +468,16 @@ impl LogisticFit {
     #[must_use]
     pub fn status(&self) -> FitStatus {
         self.estimate.status
+    }
+
+    /// Newton decrement `sqrt(U' I^-1 U)` at the final iterate, where `U` is the modified score
+    /// and `I` is the Fisher information.
+    ///
+    /// Populated even when [`status`](Self::status) is not [`FitStatus::Converged`]. Returns
+    /// `None` if `I` is not positive definite or if `U` is not finite.
+    #[must_use]
+    pub fn newton_decrement(&self) -> Option<f64> {
+        self.estimate.newton_decrement
     }
 
     /// Wald confidence intervals for all parameters.
@@ -1414,6 +1444,35 @@ mod tests {
         assert!((quantities.log_likelihood - expected_loglik).abs() < 1e-12);
         let expected = faer::mat![[8.075, 3.0], [3.0, 1.5]];
         assert_mat_close(&quantities.step_matrix, &expected);
+    }
+
+    #[test]
+    fn newton_decrement_uses_fisher_information_under_augmentation() {
+        let q = quantities(&[0.0; 4], 0.5, &[0.0, 0.0]);
+        let info = q
+            .information
+            .as_ref()
+            .expect("high-leverage rows augment step_matrix at beta = 0");
+        let expected_from_info =
+            crate::linalg::spd_quadratic_form_sqrt(info, &q.modified_score).unwrap();
+        let from_step_matrix =
+            crate::linalg::spd_quadratic_form_sqrt(&q.step_matrix, &q.modified_score).unwrap();
+        assert!(
+            (expected_from_info - from_step_matrix).abs() > 0.1,
+            "test requires augmented J_S to differ from Fisher information I"
+        );
+
+        let mut options = LogisticOptions::default();
+        options.solver.max_iterations = 1;
+        options.solver.max_step = 0.0;
+        let data = LogisticData::new(MatrixView::from_row_major(&FEATURES, 4, 1).unwrap()).unwrap();
+        let fit = data.model(&RESPONSE).options(options).fit().unwrap();
+        assert_eq!(fit.status(), FitStatus::MaximumIterations);
+        let decrement = fit.newton_decrement().unwrap();
+        assert!(
+            (decrement - expected_from_info).abs() < 1e-12,
+            "got {decrement}, expected {expected_from_info} (step_matrix gave {from_step_matrix})"
+        );
     }
 
     #[test]
