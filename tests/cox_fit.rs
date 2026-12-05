@@ -823,3 +823,318 @@ fn profile_interval_reports_failed_evaluation_as_nonconvergence() {
     assert_eq!(upper.status(), InferenceStatus::ProfileBoundNonconvergence);
     assert!(upper.bound().is_nan());
 }
+
+#[test]
+fn initial_parameters_warm_start_reduces_iterations_and_matches_cold_start() {
+    let sep_view = MatrixView::from_row_major(separation::X, separation::N, separation::P).unwrap();
+    let unp_view =
+        MatrixView::from_row_major(unpenalized::X, unpenalized::N, unpenalized::P).unwrap();
+
+    for (data, penalty_weight) in [
+        (
+            CoxData::new(sep_view, separation::TIME, separation::EVENT).unwrap(),
+            0.5,
+        ),
+        (
+            CoxData::new(unp_view, unpenalized::TIME, unpenalized::EVENT).unwrap(),
+            0.0,
+        ),
+    ] {
+        let options = CoxOptions {
+            penalty_weight,
+            ..CoxOptions::default()
+        };
+        let cold = data.model().options(options).fit().unwrap();
+        assert_eq!(cold.status(), FitStatus::Converged);
+        assert!(cold.iterations() >= 3);
+
+        // Starting from the converged coefficients exits at iteration 0 and still populates
+        // baseline curves and inference accurately.
+        let exact_start = data
+            .model()
+            .initial_parameters(cold.coefficients())
+            .options(options)
+            .fit()
+            .unwrap();
+        assert_eq!(exact_start.status(), FitStatus::Converged);
+        assert_eq!(exact_start.iterations(), 0);
+        assert_close(exact_start.coefficients(), cold.coefficients(), 1e-12);
+        assert_close(
+            &[exact_start.log_likelihood()],
+            &[cold.log_likelihood()],
+            1e-12,
+        );
+        assert_close(exact_start.standard_errors(), cold.standard_errors(), 1e-12);
+        assert_close(
+            exact_start.cumulative_baseline_hazard(),
+            cold.cumulative_baseline_hazard(),
+            1e-12,
+        );
+        assert_close(
+            exact_start.baseline_survival(),
+            cold.baseline_survival(),
+            1e-12,
+        );
+
+        // Starting near the optimum takes fewer iterations and reaches the same solution.
+        let nearby: Vec<f64> = cold.coefficients().iter().map(|&b| 0.9 * b).collect();
+        let warm = data
+            .model()
+            .initial_parameters(&nearby)
+            .options(options)
+            .fit()
+            .unwrap();
+        assert_eq!(warm.status(), FitStatus::Converged);
+        assert!(
+            warm.iterations() < cold.iterations(),
+            "expected warm ({}) < cold ({})",
+            warm.iterations(),
+            cold.iterations()
+        );
+        assert_close(warm.coefficients(), cold.coefficients(), 1e-6);
+        assert_close(&[warm.log_likelihood()], &[cold.log_likelihood()], 1e-10);
+    }
+
+    // Feature centering in CoxData leaves beta unchanged, so initial_parameters transfers cleanly
+    // to translated features.
+    let translated_x: Vec<f64> = separation::X.iter().map(|&v| v + 1e6).collect();
+    let translated_view =
+        MatrixView::from_row_major(&translated_x, separation::N, separation::P).unwrap();
+    let cold = separation_fit();
+    let warm_translated = CoxData::new(translated_view, separation::TIME, separation::EVENT)
+        .unwrap()
+        .model()
+        .initial_parameters(cold.coefficients())
+        .fit()
+        .unwrap();
+    assert_eq!(warm_translated.status(), FitStatus::Converged);
+    assert_eq!(warm_translated.iterations(), 0);
+    assert_close(warm_translated.coefficients(), cold.coefficients(), 1e-6);
+}
+
+#[test]
+fn initial_parameters_rejects_bad_inputs() {
+    let view = MatrixView::from_row_major(separation::X, separation::N, separation::P).unwrap();
+    let data = CoxData::new(view, separation::TIME, separation::EVENT).unwrap();
+
+    for wrong_len in [0, separation::P - 1, separation::P + 1] {
+        let params = vec![0.0; wrong_len];
+        assert!(matches!(
+            data.model().initial_parameters(&params).fit(),
+            Err(Error::InvalidDimensions(_))
+        ));
+    }
+    for bad in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+        let mut params = [0.0; separation::P];
+        params[1] = bad;
+        assert!(matches!(
+            data.model().initial_parameters(&params).fit(),
+            Err(Error::InvalidInput(_))
+        ));
+    }
+}
+
+#[test]
+fn newton_decrement_reported_on_converged_and_nonconverged_fits() {
+    let view = MatrixView::from_row_major(separation::X, separation::N, separation::P).unwrap();
+    let data = CoxData::new(view, separation::TIME, separation::EVENT).unwrap();
+
+    let converged = data.model().fit().unwrap();
+    assert_eq!(converged.status(), FitStatus::Converged);
+    let converged_dec = converged.newton_decrement().unwrap();
+    assert!((0.0..1e-4).contains(&converged_dec), "got {converged_dec}");
+
+    let mut iter1_opts = CoxOptions::default();
+    iter1_opts.solver.max_iterations = 1;
+    let mut iter3_opts = CoxOptions::default();
+    iter3_opts.solver.max_iterations = 3;
+    let iter1 = data.model().options(iter1_opts).fit().unwrap();
+    let iter3 = data.model().options(iter3_opts).fit().unwrap();
+    assert_eq!(iter1.status(), FitStatus::MaximumIterations);
+    assert_eq!(iter3.status(), FitStatus::MaximumIterations);
+    assert!(iter1.covariance().is_none());
+    let dec1 = iter1.newton_decrement().unwrap();
+    let dec3 = iter3.newton_decrement().unwrap();
+    assert!(
+        dec1 > dec3 && dec3 > converged_dec,
+        "{dec1} > {dec3} > {converged_dec}"
+    );
+
+    // When the information matrix suffers catastrophic cancellation at extreme beta under
+    // unpenalized monotone likelihood, newton_decrement() returns None.
+    let mono_x: Vec<f64> = (1..=8).map(f64::from).collect();
+    let mono_event: Vec<bool> = (1..=8).map(|t| t % 2 == 1).collect();
+    let mono_data = CoxData::new(
+        MatrixView::from_row_major(&mono_x, 8, 1).unwrap(),
+        &mono_x,
+        &mono_event,
+    )
+    .unwrap();
+    let mut unp_opts = CoxOptions {
+        penalty_weight: 0.0,
+        ..CoxOptions::default()
+    };
+    unp_opts.solver.max_iterations = 1;
+    unp_opts.solver.max_step = 0.0;
+    let cancelled = mono_data
+        .model()
+        .initial_parameters(&[-50.0])
+        .options(unp_opts)
+        .fit()
+        .unwrap();
+    assert_eq!(cancelled.status(), FitStatus::MaximumIterations);
+    assert_eq!(cancelled.newton_decrement(), None);
+}
+
+#[test]
+fn decrement_tolerance_converges_on_large_scale_and_rejects_unpenalized_monotone_likelihood() {
+    let scale = 1e4;
+    let scaled_x: Vec<f64> = separation::X.iter().map(|&v| v * scale).collect();
+    let view = MatrixView::from_row_major(&scaled_x, separation::N, separation::P).unwrap();
+    let data = CoxData::new(view, separation::TIME, separation::EVENT).unwrap();
+
+    let mut options = CoxOptions::default();
+    options.solver.gradient_tolerance = 0.0;
+    options.solver.step_tolerance = 1e-6;
+    options.solver.decrement_tolerance = 1e-5;
+
+    let fit = data.model().options(options).fit().unwrap();
+    assert_eq!(fit.status(), FitStatus::Converged);
+    let decrement = fit.newton_decrement().unwrap();
+    assert!(decrement < 1e-5, "decrement {decrement}");
+
+    let reference = separation_fit();
+    let unscaled_coef: Vec<f64> = fit.coefficients().iter().map(|&b| b * scale).collect();
+    assert_close(&unscaled_coef, reference.coefficients(), 1e-5);
+
+    let lrt = fit.likelihood_ratio_test(&[0], true).unwrap();
+    let ref_lrt = reference.likelihood_ratio_test(&[0], true).unwrap();
+    assert!(lrt.is_valid(), "LRT status {:?}", lrt.status());
+    assert_close(&[lrt.chi_squared()], &[ref_lrt.chi_squared()], 1e-5);
+
+    // Unpenalized monotone likelihood must not falsely converge even with generous
+    // decrement_tolerance = 1e-3.
+    let mono_x: Vec<f64> = (1..=8).map(f64::from).collect();
+    let mono_event: Vec<bool> = (1..=8).map(|t| t % 2 == 1).collect();
+    let mono_data = CoxData::new(
+        MatrixView::from_row_major(&mono_x, 8, 1).unwrap(),
+        &mono_x,
+        &mono_event,
+    )
+    .unwrap();
+    let mut unp_options = CoxOptions {
+        penalty_weight: 0.0,
+        ..CoxOptions::default()
+    };
+    unp_options.solver.max_iterations = 10;
+    unp_options.solver.gradient_tolerance = 0.0;
+    unp_options.solver.step_tolerance = 1e-6;
+    unp_options.solver.decrement_tolerance = 1e-3;
+    let mono_fit = mono_data.model().options(unp_options).fit().unwrap();
+    assert_ne!(mono_fit.status(), FitStatus::Converged);
+
+    let sep_view = MatrixView::from_row_major(separation::X, separation::N, separation::P).unwrap();
+    let sep_data = CoxData::new(sep_view, separation::TIME, separation::EVENT).unwrap();
+    let unp_fit = sep_data.model().options(unp_options).fit().unwrap();
+    assert_ne!(unp_fit.status(), FitStatus::Converged);
+}
+
+#[test]
+fn rounding_noise_step_halves_instead_of_oscillating_across_optimum() {
+    // Near the optimum, the Firth penalty doubles the curvature relative to the Fisher
+    // information, so the full step jumps across the stationary point with an unchanged score
+    // magnitude and a 1-ULP log-likelihood dip. The solver must reject the full step, halve it,
+    // and converge instead of oscillating until max_iterations.
+    let x = [10_000.0, 0.0];
+    let time = [1.0, 2.0];
+    let event = [true, false];
+    let offset = [3.0_f64.ln() + 1e-7, 0.0];
+
+    let data = CoxData::new(MatrixView::from_row_major(&x, 2, 1).unwrap(), &time, &event).unwrap();
+    let fit = data.model().offset(&offset).fit().unwrap();
+    assert_eq!(fit.status(), FitStatus::Converged);
+    assert!(
+        fit.iterations() <= 5,
+        "expected fast convergence, got {} iterations",
+        fit.iterations()
+    );
+    assert!(fit.covariance().is_some());
+    let decrement = fit.newton_decrement().unwrap();
+    assert!(
+        decrement < 1e-10,
+        "expected tiny decrement, got {decrement}"
+    );
+    assert!(
+        (10_000.0 * fit.coefficients()[0] + offset[0] - 3.0_f64.ln()).abs() < 1e-13,
+        "linear predictor {}, expected {}",
+        10_000.0 * fit.coefficients()[0] + offset[0],
+        3.0_f64.ln()
+    );
+}
+
+#[test]
+fn rounding_noise_accounts_for_penalty_cancellation_in_cox_log_likelihood() {
+    // Scaling the covariate by 10,000 makes the partial log-likelihood (-10.60) and Firth penalty
+    // (+9.88) nearly cancel (-0.72), so rounding noise in the final step is proportional to their
+    // pre-cancellation magnitudes rather than |ll|.
+    let base_x = [0.0, 1.0, 2.0, 0.0, 1.0, 2.0, 0.0, 1.0];
+    let scale = 10_000.0;
+    let scaled_x: Vec<f64> = base_x.iter().map(|&v| v * scale).collect();
+    let time = [1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0];
+    let event = [true; 8];
+
+    let mut tight_options = CoxOptions::default();
+    tight_options.solver.gradient_tolerance = 1e-10;
+    tight_options.solver.step_tolerance = 1e-10;
+    let base_fit = CoxData::new(
+        MatrixView::from_row_major(&base_x, 8, 1).unwrap(),
+        &time,
+        &event,
+    )
+    .unwrap()
+    .model()
+    .options(tight_options)
+    .fit()
+    .unwrap();
+    let scaled_fit = CoxData::new(
+        MatrixView::from_row_major(&scaled_x, 8, 1).unwrap(),
+        &time,
+        &event,
+    )
+    .unwrap()
+    .model()
+    .fit()
+    .unwrap();
+
+    assert_eq!(base_fit.status(), FitStatus::Converged);
+    assert_eq!(scaled_fit.status(), FitStatus::Converged);
+    assert!(scaled_fit.covariance().is_some());
+    let unscaled_coef = [scaled_fit.coefficients()[0] * scale];
+    assert_close(&unscaled_coef, base_fit.coefficients(), 1e-7);
+}
+
+#[test]
+fn rescaled_unpenalized_monotone_likelihood_does_not_falsely_converge() {
+    let x: Vec<f64> = (1..=8).map(|t| f64::from(t) * 1e5).collect();
+    let time: Vec<f64> = (1..=8).map(f64::from).collect();
+    let event: Vec<bool> = (1..=8).map(|t| t % 2 == 1).collect();
+    let data = CoxData::new(MatrixView::from_row_major(&x, 8, 1).unwrap(), &time, &event).unwrap();
+
+    for decrement_tolerance in [1e-3, 0.0] {
+        let mut options = CoxOptions {
+            penalty_weight: 0.0,
+            ..CoxOptions::default()
+        };
+        options.solver.max_iterations = 25;
+        options.solver.step_tolerance = 1e-4;
+        options.solver.decrement_tolerance = decrement_tolerance;
+        let fit = data.model().options(options).fit().unwrap();
+        assert_ne!(
+            fit.status(),
+            FitStatus::Converged,
+            "decrement_tolerance={decrement_tolerance} falsely converged at iter {}",
+            fit.iterations()
+        );
+        assert!(fit.covariance().is_none());
+    }
+}

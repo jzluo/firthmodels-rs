@@ -12,7 +12,7 @@ use crate::linalg::{
     weighted_gram,
 };
 use crate::simd::{axpy, dot, exp_shifted};
-use crate::solver::{FitStatus, IterationQuantities, NewtonOptions, newton_raphson};
+use crate::solver::{FitStatus, IterationQuantities, NewtonOptions, Objective, newton_raphson};
 use crate::sum::CompensatedSum;
 use crate::validation::{
     validate_feature_count, validate_finite_features, validate_nonnegative_weights,
@@ -44,7 +44,7 @@ macro_rules! with_const_k {
 ///
 /// The [`Default`] implementation uses Firth's penalty (`penalty_weight = 0.5`) with
 /// `max_iterations = 50`, `max_step = 5.0`, `max_half_steps = 5`,
-/// `gradient_tolerance = 1e-4`, and `step_tolerance = 1e-6`.
+/// `gradient_tolerance = 1e-4`, `step_tolerance = 1e-6`, and `decrement_tolerance = 0.0`.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct CoxOptions {
     /// Weight of the Jeffreys-prior penalty term. Defaults to `0.5` for Firth's penalty; set to
@@ -63,6 +63,7 @@ impl Default for CoxOptions {
                 max_half_steps: 5,
                 gradient_tolerance: 1e-4,
                 step_tolerance: 1e-6,
+                decrement_tolerance: 0.0,
             },
         }
     }
@@ -104,14 +105,16 @@ impl CoxData {
 
     /// Creates a Cox proportional hazards model for this data.
     ///
-    /// Defaults to unit weights, zero offsets, and [`CoxOptions::default()`]; configure them with
-    /// [`sample_weight`](CoxModel::sample_weight), [`offset`](CoxModel::offset), and
+    /// Defaults to unit weights, zero offsets, zero starting parameters, and
+    /// [`CoxOptions::default()`]; configure them with [`sample_weight`](CoxModel::sample_weight),
+    /// [`offset`](CoxModel::offset), [`initial_parameters`](CoxModel::initial_parameters), and
     /// [`options`](CoxModel::options).
     pub fn model(&self) -> CoxModel<'_> {
         CoxModel {
             data: self,
             sample_weight: None,
             offset: None,
+            initial_parameters: None,
             options: CoxOptions::default(),
         }
     }
@@ -171,6 +174,7 @@ pub struct CoxModel<'a> {
     data: &'a CoxData,
     sample_weight: Option<&'a [f64]>,
     offset: Option<&'a [f64]>,
+    initial_parameters: Option<&'a [f64]>,
     options: CoxOptions,
 }
 
@@ -192,6 +196,14 @@ impl<'a> CoxModel<'a> {
         self
     }
 
+    /// Sets starting coefficient values for the Newton-Raphson solver instead of zeros.
+    ///
+    /// Entries must match the order of [`CoxFit::coefficients`].
+    pub fn initial_parameters(mut self, initial_parameters: &'a [f64]) -> Self {
+        self.initial_parameters = Some(initial_parameters);
+        self
+    }
+
     pub fn options(mut self, options: CoxOptions) -> Self {
         self.options = options;
         self
@@ -205,8 +217,9 @@ impl<'a> CoxModel<'a> {
     /// # Errors
     ///
     /// Returns [`Error::InvalidDimensions`] if `sample_weight` or `offset` does not have one entry
-    /// per original input row. Returns [`Error::InvalidInput`] if an option is out of range, if
-    /// any weight is negative or non-finite, if any offset is non-finite, or if there are no
+    /// per original input row, or if `initial_parameters` does not have one entry per feature.
+    /// Returns [`Error::InvalidInput`] if an option is out of range, if any weight is negative or
+    /// non-finite, if any offset or initial parameter is non-finite, or if there are no
     /// positive-weight events. Returns [`Error::RankDeficient`] when a linear combination of the
     /// feature columns is constant over the positive-weight rows (for example, a full set of
     /// indicator columns summing to one), since the partial likelihood does not identify such
@@ -218,11 +231,15 @@ impl<'a> CoxModel<'a> {
         validate_penalty_weight(options.penalty_weight)?;
 
         let data = &*self.data.inner;
+        let beta_start = validate_optional_vector(
+            self.initial_parameters,
+            data.n_features(),
+            0.0,
+            "initial_parameters",
+        )?;
         let inputs = CaseInputs::new(data, self.sample_weight, self.offset)?;
         let mut objective = CoxObjective::new(data, &inputs, options.penalty_weight);
-        let result = newton_raphson(options.solver, vec![0.0; data.n_features()], |beta| {
-            objective.evaluate(beta)
-        })?;
+        let result = newton_raphson(options.solver, beta_start, &mut objective)?;
         let estimate = Estimate::new(result);
 
         // The solver's last evaluation is at the accepted beta unless step halving failed.
@@ -260,6 +277,10 @@ impl fmt::Debug for CoxModel<'_> {
             .field("data", self.data)
             .field("sample_weight_len", &self.sample_weight.map(<[f64]>::len))
             .field("offset_len", &self.offset.map(<[f64]>::len))
+            .field(
+                "initial_parameters_len",
+                &self.initial_parameters.map(<[f64]>::len),
+            )
             .field("options", &self.options)
             .finish_non_exhaustive()
     }
@@ -289,6 +310,7 @@ impl fmt::Debug for CoxFit {
             .field("coefficients", &self.estimate.beta)
             .field("standard_errors", &self.estimate.standard_errors)
             .field("log_likelihood", &self.estimate.log_likelihood)
+            .field("newton_decrement", &self.estimate.newton_decrement)
             .field("status", &self.estimate.status)
             .field("iterations", &self.estimate.iterations)
             .field("data", &self.data)
@@ -381,6 +403,18 @@ impl CoxFit {
     #[must_use]
     pub fn status(&self) -> FitStatus {
         self.estimate.status
+    }
+
+    /// Newton decrement `sqrt(U' I^-1 U)` at the final iterate, where `U` is the modified score
+    /// and `I` is the Fisher information (equivalently, the length of the Fisher-scoring step
+    /// `I^-1 U` in Wald standard-error units).
+    ///
+    /// Populated even when [`status`](Self::status) is not [`FitStatus::Converged`]. Returns
+    /// `None` if `I` is not positive definite, has lost precision to cancellation, or if `U` is
+    /// not finite.
+    #[must_use]
+    pub fn newton_decrement(&self) -> Option<f64> {
+        self.estimate.newton_decrement
     }
 
     /// Unique event times in ascending order.
@@ -527,10 +561,9 @@ impl CoxFit {
     /// out of bounds. Non-convergence of the full or constrained fit is not an error; it is
     /// reported via [`LrtResult::status`].
     pub fn likelihood_ratio_test(&self, indices: &[usize], warm_start: bool) -> Result<LrtResult> {
-        let mut objective = self.objective();
         self.estimate
-            .likelihood_ratio_test(indices, warm_start, self.options.solver, |beta| {
-                objective.evaluate(beta)
+            .likelihood_ratio_test(indices, warm_start, self.options.solver, || {
+                self.objective()
             })
     }
 
@@ -1067,6 +1100,7 @@ fn cox_quantities(
 
     let mut quantities = IterationQuantities {
         log_likelihood: pass.log_likelihood,
+        log_likelihood_scale: pass.log_likelihood_scale,
         modified_score: pass.score.clone(),
         step_matrix: information,
         information: None,
@@ -1094,6 +1128,7 @@ fn cox_quantities(
         workspace,
     );
     quantities.log_likelihood += penalty_weight * cholesky.log_determinant;
+    quantities.log_likelihood_scale += penalty_weight * cholesky.log_determinant_scale;
 
     Ok(quantities)
 }
@@ -1290,6 +1325,7 @@ struct RiskSetPass {
     /// Risk-weighted covariate means at each event block, row-major `(n_event_blocks, k)`.
     x_bar: Vec<f64>,
     log_likelihood: f64,
+    log_likelihood_scale: f64,
     score: Vec<f64>,
 }
 
@@ -1330,6 +1366,48 @@ impl<'a> CoxObjective<'a> {
     }
 }
 
+impl Objective for CoxObjective<'_> {
+    fn evaluate(&mut self, beta: &[f64]) -> Result<IterationQuantities> {
+        CoxObjective::evaluate(self, beta)
+    }
+
+    fn linear_predictor_step_exceeds(&self, delta: &[f64], limit: f64) -> bool {
+        // Penalized fits have a strictly finite maximizer, so only unpenalized fits can diverge
+        // under monotone likelihood while rescaling keeps `max_delta` small.
+        if self.penalty_weight > 0.0 {
+            return false;
+        }
+        let mut min_step = f64::INFINITY;
+        let mut max_step = f64::NEG_INFINITY;
+        for i in 0..self.inputs.risk_set_rows() {
+            if self
+                .inputs
+                .eta_shift
+                .as_ref()
+                .is_some_and(|shift| shift[i] == f64::NEG_INFINITY)
+            {
+                continue;
+            }
+            let step: f64 = self
+                .data
+                .row(i)
+                .iter()
+                .zip(delta)
+                .map(|(&x, &d)| x * d)
+                .sum();
+            if !step.is_finite() {
+                return true;
+            }
+            min_step = min_step.min(step);
+            max_step = max_step.max(step);
+            if max_step - min_step >= limit {
+                return true;
+            }
+        }
+        false
+    }
+}
+
 struct FirthWorkspace {
     h_bar: Vec<f64>,
     /// `x_bar @ fisher_inverse` for one chunk of event blocks.
@@ -1348,6 +1426,7 @@ impl CoxWorkspace {
                 log_s0: Vec::new(),
                 x_bar: Vec::new(),
                 log_likelihood: 0.0,
+                log_likelihood_scale: 0.0,
                 score: vec![0.0; k],
             },
             firth: FirthWorkspace {
@@ -1373,6 +1452,7 @@ fn risk_set_pass(data: &CoxPrecomputed, inputs: &CaseInputs, beta: &[f64], pass:
         log_s0,
         x_bar,
         log_likelihood,
+        log_likelihood_scale,
         score,
     } = pass;
     pass_beta.clear();
@@ -1423,6 +1503,7 @@ fn risk_set_pass(data: &CoxPrecomputed, inputs: &CaseInputs, beta: &[f64], pass:
     // `CaseInputs` contains the event totals of the score and the log-likelihood. The scan computes
     // only the risk-set terms.
     let mut log_likelihood_sum = CompensatedSum::default();
+    let mut log_likelihood_abs = 0.0;
     let score = score.as_mut_slice();
     score.copy_from_slice(&inputs.event_feature_totals);
     with_const_k!(
@@ -1437,6 +1518,7 @@ fn risk_set_pass(data: &CoxPrecomputed, inputs: &CaseInputs, beta: &[f64], pass:
             x_bar,
             score,
             &mut log_likelihood_sum,
+            &mut log_likelihood_abs,
         ),
         {
             let event_block_ends = inputs.event_block_ends.as_slice();
@@ -1473,20 +1555,24 @@ fn risk_set_pass(data: &CoxPrecomputed, inputs: &CaseInputs, beta: &[f64], pass:
                     *score -= event_weight * *mean;
                 }
                 // Add the running maximum back to undo the risk-set scaling.
-                log_s0[e] = running_max_eta[i] + s0.ln();
+                let s0_ln = s0.ln();
+                log_s0[e] = running_max_eta[i] + s0_ln;
                 log_likelihood_sum.add(-event_weight * log_s0[e]);
+                log_likelihood_abs += event_weight * (1.0 + running_max_eta[i].abs() + s0_ln.abs());
                 block_s0[e] = s0;
                 e += 1;
             }
         },
     );
-    let event_eta: f64 = inputs
-        .event_feature_totals
-        .iter()
-        .zip(beta)
-        .map(|(total, beta)| total * beta)
-        .sum();
+    let mut event_eta = 0.0;
+    let mut event_eta_abs = 0.0;
+    for (&total, &beta) in inputs.event_feature_totals.iter().zip(beta) {
+        let term = total * beta;
+        event_eta += term;
+        event_eta_abs += term.abs();
+    }
     *log_likelihood = event_eta + inputs.event_offset_total + log_likelihood_sum.total();
+    *log_likelihood_scale = event_eta_abs + inputs.event_offset_total.abs() + log_likelihood_abs;
 }
 
 /// Runs the loop of `risk_set_pass` over the samples for `K` features.
@@ -1503,6 +1589,7 @@ fn scan_rows<S: Simd, const K: usize>(
     x_bar: &mut [f64],
     score: &mut [f64],
     log_likelihood_sum: &mut CompensatedSum,
+    log_likelihood_abs: &mut f64,
 ) {
     let event_block_ends = inputs.event_block_ends.as_slice();
     let (rows, _) = data.x[..inputs.risk_set_rows() * K].as_chunks::<K>();
@@ -1539,8 +1626,10 @@ fn scan_rows<S: Simd, const K: usize>(
             score_sums[j] -= event_weight * mean[j];
         }
         // Add the running maximum back to undo the risk-set scaling.
-        log_s0[e] = running_max_eta[i] + s0.ln();
+        let s0_ln = s0.ln();
+        log_s0[e] = running_max_eta[i] + s0_ln;
         log_likelihood_sum.add(-event_weight * log_s0[e]);
+        *log_likelihood_abs += event_weight * (1.0 + running_max_eta[i].abs() + s0_ln.abs());
         block_s0[e] = s0;
         e += 1;
     }

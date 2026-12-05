@@ -9,7 +9,8 @@ pub use lrt::LrtResult;
 pub use profile_ci::{ProfileBound, ProfileOptions, Tail};
 
 use crate::Result;
-use crate::solver::{FitStatus, NewtonResult};
+use crate::linalg::{cholesky_factor_logdet, has_cancelled_direction};
+use crate::solver::{FitStatus, IterationQuantities, NewtonResult};
 use wald::{WaldSummary, wald_confidence_intervals, wald_log10_p_values, wald_summary};
 
 /// Status of a penalized likelihood ratio test or a profile likelihood bound.
@@ -45,6 +46,9 @@ impl InferenceStatus {
 pub(crate) struct Estimate {
     pub(crate) beta: Vec<f64>,
     pub(crate) log_likelihood: f64,
+    /// Newton decrement `sqrt(U' I^-1 U)` at `beta`, when `I` is positive definite and not
+    /// cancelled.
+    pub(crate) newton_decrement: Option<f64>,
     /// The Fisher information at `beta`.
     information: Mat<f64>,
     /// The inverse of `information` in row-major order.
@@ -57,20 +61,37 @@ pub(crate) struct Estimate {
 
 impl Estimate {
     pub(crate) fn new(result: NewtonResult) -> Self {
-        let log_likelihood = result.quantities.log_likelihood;
-        // Wald inference uses the Fisher information, not the step matrix.
-        let information = result.quantities.into_information();
+        let IterationQuantities {
+            log_likelihood,
+            modified_score,
+            step_matrix,
+            information,
+            gram_diagonal,
+            ..
+        } = result.quantities;
+        // Wald inference and the Newton decrement use the Fisher information, not the step matrix.
+        let information = information.unwrap_or(step_matrix);
+        // A converged fit already checked cancellation in `newton_raphson`.
+        let cancelled = !result.status.is_converged()
+            && has_cancelled_direction(&information, gram_diagonal.as_deref());
+        let factor = (!cancelled)
+            .then(|| cholesky_factor_logdet(&information).ok())
+            .flatten();
+        let newton_decrement = factor
+            .as_ref()
+            .and_then(|factor| factor.inverse_quadratic_form_sqrt(&modified_score));
         let WaldSummary {
             covariance,
             standard_errors,
             p_values,
         } = wald_summary(
             &result.beta,
-            result.status.is_converged().then_some(&information),
+            factor.as_ref().filter(|_| result.status.is_converged()),
         );
         Self {
             beta: result.beta,
             log_likelihood,
+            newton_decrement,
             information,
             covariance,
             standard_errors,

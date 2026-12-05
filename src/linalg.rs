@@ -7,7 +7,7 @@ use faer::linalg::triangular_solve::{
     solve_lower_triangular_in_place, solve_upper_triangular_in_place,
 };
 use faer::reborrow::{Reborrow, ReborrowMut};
-use faer::{Accum, ColMut, Mat, MatMut, MatRef, Par, Spec};
+use faer::{Accum, ColMut, ColRef, Mat, MatMut, MatRef, Par, Spec};
 use fearless_simd::{Level, dispatch, prelude::*};
 
 use crate::{Error, Result};
@@ -22,10 +22,21 @@ pub(crate) fn spd_solve(matrix: &Mat<f64>, rhs: &[f64]) -> Result<Vec<f64>> {
     Ok(solution)
 }
 
+/// Computes `sqrt(rhs' matrix^-1 rhs)` for a symmetric positive-definite `matrix`, returning `None`
+/// if `matrix` is not positive definite or if `rhs` or the solve is not finite.
+pub(crate) fn spd_quadratic_form_sqrt(matrix: &Mat<f64>, rhs: &[f64]) -> Option<f64> {
+    cholesky_factor_logdet(matrix)
+        .ok()?
+        .inverse_quadratic_form_sqrt(rhs)
+}
+
 /// Result of `cholesky_inverse_logdet` and `pivoted_cholesky_inverse_logdet`.
 pub(crate) struct CholeskySummary {
     pub(crate) inverse: Mat<f64>,
     pub(crate) log_determinant: f64,
+    /// Sum of `2 * (|ln(pivot)| + 1)` across the Cholesky pivots, bounding the pre-cancellation
+    /// scale of `log_determinant` and the `O(eps)` absolute error from relative error in each pivot.
+    pub(crate) log_determinant_scale: f64,
     pub(crate) minimum_pivot: f64,
 }
 
@@ -37,6 +48,8 @@ pub(crate) struct CholeskyFactor {
     #[cfg(accelerate)]
     cached_inverse: std::cell::OnceCell<Mat<f64>>,
     pub(crate) log_determinant: f64,
+    /// Sum of `2 * (|ln(pivot)| + 1)` across the Cholesky pivots.
+    pub(crate) log_determinant_scale: f64,
     pub(crate) minimum_pivot: f64,
     /// The smallest pivot of the factor of `D A D`, where `D = diag(A)^(-1/2)`.
     pub(crate) minimum_relative_pivot: f64,
@@ -101,7 +114,7 @@ impl MatrixScratch {
 }
 
 impl CholeskyFactor {
-    fn inverse(&self) -> Mat<f64> {
+    pub(crate) fn inverse(&self) -> Mat<f64> {
         let n = self.lower.nrows();
         let mut out = Mat::zeros(n, n);
         let mut scratch = MemBuffer::new(llt::inverse::inverse_scratch::<f64>(n, Par::Seq));
@@ -113,6 +126,23 @@ impl CholeskyFactor {
         );
         copy_lower_to_upper(&mut out);
         out
+    }
+
+    /// Computes `sqrt(rhs' A^-1 rhs)` from the Cholesky factor `L` (`A = L L'`) as
+    /// `||L^-1 rhs||_2`, returning `None` if `rhs` or the solve is not finite.
+    pub(crate) fn inverse_quadratic_form_sqrt(&self, rhs: &[f64]) -> Option<f64> {
+        debug_assert_eq!(rhs.len(), self.lower.nrows());
+        if rhs.iter().any(|value| !value.is_finite()) {
+            return None;
+        }
+        let mut solved = rhs.to_vec();
+        let column = ColMut::from_slice_mut(&mut solved).as_mat_mut();
+        solve_lower_triangular_in_place(self.lower.as_ref(), column, Par::Seq);
+        if solved.iter().any(|value| !value.is_finite()) {
+            return None;
+        }
+        let norm = ColRef::from_slice(&solved).norm_l2();
+        norm.is_finite().then_some(norm)
     }
 
     /// Computes the squared norm of `L^-1 @ x[i, :].T` for each row of `x`.
@@ -345,22 +375,30 @@ pub(crate) fn cholesky_factor_logdet(matrix: &Mat<f64>) -> Result<CholeskyFactor
     let mut lower = matrix.clone();
     cholesky_lower_in_place(lower.as_mut())?;
     let mut log_determinant = 0.0;
+    let mut log_determinant_scale = 0.0;
     let mut minimum_pivot = f64::INFINITY;
     let mut minimum_relative_pivot = f64::INFINITY;
+    // A rank-deficient matrix can survive unpivoted Cholesky with a trailing pivot at the
+    // `sqrt(n * eps)` roundoff floor (for example, `0.5 - (0.5 / sqrt(0.5))^2` in f64).
+    let relative_pivot_cutoff = (n as f64 * f64::EPSILON).sqrt();
     for i in 0..n {
         let pivot = lower[(i, i)];
-        if !pivot.is_finite() || pivot <= 0.0 {
+        let relative_pivot = pivot / matrix[(i, i)].sqrt();
+        if !relative_pivot.is_finite() || relative_pivot <= relative_pivot_cutoff {
             return Err(Error::NotPositiveDefinite);
         }
-        log_determinant += 2.0 * pivot.ln();
+        let log_pivot = pivot.ln();
+        log_determinant += 2.0 * log_pivot;
+        log_determinant_scale += 2.0 * (log_pivot.abs() + 1.0);
         minimum_pivot = minimum_pivot.min(pivot);
-        minimum_relative_pivot = minimum_relative_pivot.min(pivot / matrix[(i, i)].sqrt());
+        minimum_relative_pivot = minimum_relative_pivot.min(relative_pivot);
     }
     Ok(CholeskyFactor {
         lower,
         #[cfg(accelerate)]
         cached_inverse: std::cell::OnceCell::new(),
         log_determinant,
+        log_determinant_scale,
         minimum_pivot,
         minimum_relative_pivot,
     })
@@ -368,22 +406,36 @@ pub(crate) fn cholesky_factor_logdet(matrix: &Mat<f64>) -> Result<CholeskyFactor
 
 /// Returns true when `matrix` has no correct digits in some direction.
 ///
-/// `matrix` is a Gram matrix minus another term, and `gram_diagonal` is the diagonal of that Gram
-/// matrix. Rounding in the subtraction is about `eps` times the Gram matrix, so the check scales
-/// `matrix` by `gram_diagonal` before it tests the Cholesky pivots.
-pub(crate) fn has_cancelled_direction(matrix: &Mat<f64>, gram_diagonal: &[f64]) -> bool {
-    if gram_diagonal.iter().any(|&value| value <= 0.0) {
-        return true;
+/// Scales `matrix` by `diagonal` (the pre-subtraction Gram diagonal when present, or
+/// `diag(matrix)` otherwise) into `S = D^(-1/2) A D^(-1/2)` and checks its inverse diagonal
+/// `(S^-1)_{ii}`. Because `(S^-1)_{ii} >= 1 / L_{ii}^2` for any column ordering, this detects
+/// rank deficiency and cancellation even when an unpivoted Cholesky pivot is inflated by an
+/// earlier small pivot.
+pub(crate) fn has_cancelled_direction(matrix: &Mat<f64>, diagonal: Option<&[f64]>) -> bool {
+    let k = matrix.nrows();
+    debug_assert_eq!(matrix.ncols(), k);
+    if let Some(values) = diagonal {
+        debug_assert_eq!(values.len(), k);
     }
-    let scale: Vec<f64> = gram_diagonal
-        .iter()
-        .map(|value| value.sqrt().recip())
-        .collect();
-    let k = scale.len();
+    if k == 0 {
+        return false;
+    }
+    let mut scale = Vec::with_capacity(k);
+    for i in 0..k {
+        let diag = diagonal.map_or(matrix[(i, i)], |values| values[i]);
+        if !diag.is_finite() || diag <= 0.0 {
+            return true;
+        }
+        scale.push(diag.sqrt().recip());
+    }
     let scaled = Mat::from_fn(k, k, |r, s| matrix[(r, s)] * scale[r] * scale[s]);
-    let pivot_cutoff = k as f64 * f64::EPSILON;
+    let max_vif = (k as f64 * f64::EPSILON).recip();
     cholesky_factor_logdet(&scaled).map_or(true, |factor| {
-        factor.minimum_pivot * factor.minimum_pivot <= pivot_cutoff
+        let inverse = factor.inverse();
+        (0..k).any(|i| {
+            let vif = inverse[(i, i)];
+            !vif.is_finite() || vif >= max_vif
+        })
     })
 }
 
@@ -392,6 +444,7 @@ pub(crate) fn cholesky_inverse_logdet(matrix: &Mat<f64>) -> Result<CholeskySumma
     Ok(CholeskySummary {
         inverse: factor.inverse(),
         log_determinant: factor.log_determinant,
+        log_determinant_scale: factor.log_determinant_scale,
         minimum_pivot: factor.minimum_pivot,
     })
 }
@@ -469,6 +522,7 @@ pub(crate) fn pivoted_cholesky_inverse_logdet(matrix: &Mat<f64>) -> Result<Chole
     }
 
     let mut log_determinant = 0.0;
+    let mut log_determinant_scale = 0.0;
     let mut minimum_pivot = f64::INFINITY;
     for i in 0..n {
         let pivot = lower[(i, i)];
@@ -481,7 +535,9 @@ pub(crate) fn pivoted_cholesky_inverse_logdet(matrix: &Mat<f64>) -> Result<Chole
                 required: n,
             });
         }
-        log_determinant += 2.0 * pivot.ln();
+        let log_pivot = pivot.ln();
+        log_determinant += 2.0 * log_pivot;
+        log_determinant_scale += 2.0 * (log_pivot.abs() + 1.0);
         minimum_pivot = minimum_pivot.min(pivot);
     }
 
@@ -499,6 +555,7 @@ pub(crate) fn pivoted_cholesky_inverse_logdet(matrix: &Mat<f64>) -> Result<Chole
     Ok(CholeskySummary {
         inverse,
         log_determinant,
+        log_determinant_scale,
         minimum_pivot,
     })
 }
@@ -530,7 +587,7 @@ pub(crate) fn normalized_qr_pivots(
 pub(crate) fn pivoted_qr_hat_logdet(
     weighted_design: &Mat<f64>,
     hat_diagonal: &mut [f64],
-) -> Result<f64> {
+) -> Result<(f64, f64)> {
     let (n, k) = weighted_design.shape();
     debug_assert_eq!(hat_diagonal.len(), n);
     if !weighted_design.as_ref().is_all_finite() {
@@ -545,7 +602,13 @@ pub(crate) fn pivoted_qr_hat_logdet(
         return Err(Error::RankDeficient { rank, required: k });
     }
 
-    let log_determinant = 2.0 * (0..k).map(|j| r[(j, j)].abs().ln()).sum::<f64>();
+    let mut log_determinant = 0.0;
+    let mut log_determinant_scale = 0.0;
+    for j in 0..k {
+        let log_pivot = r[(j, j)].abs().ln();
+        log_determinant += 2.0 * log_pivot;
+        log_determinant_scale += 2.0 * (log_pivot.abs() + 1.0);
+    }
 
     let q = qr.compute_thin_Q();
     hat_diagonal.fill(0.0);
@@ -554,7 +617,7 @@ pub(crate) fn pivoted_qr_hat_logdet(
             *leverage += value * value;
         }
     }
-    Ok(log_determinant)
+    Ok((log_determinant, log_determinant_scale))
 }
 
 /// Solves the square system `matrix * x = rhs` for every column of `rhs` with one LU
@@ -1125,7 +1188,7 @@ mod tests {
             [1.0, -1.1, 1.3]
         ];
         let mut hat_diagonal = vec![0.0; 5];
-        let log_determinant = pivoted_qr_hat_logdet(&x, &mut hat_diagonal).unwrap();
+        let (log_determinant, _) = pivoted_qr_hat_logdet(&x, &mut hat_diagonal).unwrap();
 
         let xtx = x.transpose() * x.as_ref();
         let cholesky = cholesky_inverse_logdet(&xtx).unwrap();
@@ -1164,7 +1227,7 @@ mod tests {
         ));
 
         let mut hat_diagonal = vec![0.0; 4];
-        let log_determinant = pivoted_qr_hat_logdet(&x, &mut hat_diagonal).unwrap();
+        let (log_determinant, _) = pivoted_qr_hat_logdet(&x, &mut hat_diagonal).unwrap();
         assert!((log_determinant - (20.0 * d * d).ln()).abs() < 1e-8);
         assert!((hat_diagonal.iter().sum::<f64>() - 2.0).abs() < 1e-8);
     }
@@ -1277,5 +1340,45 @@ mod tests {
             assert!(scratch.packed.len() * 8 <= MATRIX_SCRATCH_BYTES);
             assert!(scratch.product.capacity() * 8 <= MATRIX_SCRATCH_BYTES);
         }
+    }
+
+    #[test]
+    fn spd_quadratic_form_sqrt_matches_explicit_inverse() {
+        let matrix = mat![[4.0, 1.0, -0.5], [1.0, 3.0, 0.75], [-0.5, 0.75, 2.5]];
+        let rhs = [1.5, -2.0, 0.5];
+        let inverse = cholesky_inverse_logdet(&matrix).unwrap().inverse;
+        let quad_form: f64 = (0..3)
+            .map(|i| {
+                (0..3)
+                    .map(|j| rhs[i] * inverse[(i, j)] * rhs[j])
+                    .sum::<f64>()
+            })
+            .sum();
+        let expected_decrement = quad_form.sqrt();
+
+        assert!(
+            (spd_quadratic_form_sqrt(&matrix, &rhs).unwrap() - expected_decrement).abs() < 1e-14
+        );
+        assert_eq!(spd_quadratic_form_sqrt(&matrix, &[0.0; 3]), Some(0.0));
+        assert_eq!(
+            spd_quadratic_form_sqrt(&matrix, &[f64::NAN, 0.0, 0.0]),
+            None
+        );
+        assert_eq!(
+            spd_quadratic_form_sqrt(&matrix, &[f64::INFINITY, 0.0, 0.0]),
+            None
+        );
+        let singular = mat![[1.0, 1.0], [1.0, 1.0]];
+        assert_eq!(spd_quadratic_form_sqrt(&singular, &[1.0, 1.0]), None);
+        let rank_one_half = mat![[0.5, 0.5], [0.5, 0.5]];
+        assert!(matches!(
+            cholesky_factor_logdet(&rank_one_half),
+            Err(Error::NotPositiveDefinite)
+        ));
+        // Rank-2 matrix whose column order inflates the trailing unpivoted Cholesky pivot
+        // (`~4.4e-7`), yet whose equilibrated inverse diagonal exceeds `1 / (k * eps)`.
+        let order_hidden_singular = mat![[99.1, 99.0, 0.1], [99.0, 99.0, 0.0], [0.1, 0.0, 0.1]];
+        assert!(has_cancelled_direction(&order_hidden_singular, None));
+        assert!(!has_cancelled_direction(&matrix, None));
     }
 }

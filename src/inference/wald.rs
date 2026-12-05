@@ -1,10 +1,10 @@
 use core::f64::consts::{LN_2, LN_10};
 
-use faer::{Mat, MatMut};
+use faer::MatMut;
 
 use crate::Result;
 use crate::inference::distributions::{normal_log_sf, normal_quantile, normal_sf};
-use crate::linalg::cholesky_inverse_logdet;
+use crate::linalg::CholeskyFactor;
 use crate::validation::validate_alpha;
 
 pub(super) struct WaldSummary {
@@ -13,21 +13,18 @@ pub(super) struct WaldSummary {
     pub p_values: Vec<f64>,
 }
 
-/// Computes the covariance, standard errors, and Wald p-values from the Fisher information at
-/// the fitted `beta`.
+/// Computes the covariance, standard errors, and Wald p-values from the Cholesky factor of the
+/// Fisher information at the fitted `beta`.
 ///
-/// If `information` is `None` or not positive definite, the covariance is `None`. The standard
-/// errors and p-values are then NaN.
-pub(super) fn wald_summary(beta: &[f64], information: Option<&Mat<f64>>) -> WaldSummary {
+/// If `factor` is `None`, the covariance is `None` and the standard errors and p-values are NaN.
+pub(super) fn wald_summary(beta: &[f64], factor: Option<&CholeskyFactor>) -> WaldSummary {
     let n_parameters = beta.len();
-    let covariance = information
-        .and_then(|information| cholesky_inverse_logdet(information).ok())
-        .map(|cholesky| {
-            let mut covariance = vec![0.0; n_parameters * n_parameters];
-            MatMut::from_row_major_slice_mut(&mut covariance, n_parameters, n_parameters)
-                .copy_from(&cholesky.inverse);
-            covariance
-        });
+    let covariance = factor.map(|cholesky| {
+        let mut covariance = vec![0.0; n_parameters * n_parameters];
+        MatMut::from_row_major_slice_mut(&mut covariance, n_parameters, n_parameters)
+            .copy_from(&cholesky.inverse());
+        covariance
+    });
 
     let standard_errors = covariance.as_ref().map_or_else(
         || vec![f64::NAN; n_parameters],
@@ -86,8 +83,9 @@ mod tests {
 
     #[test]
     fn singular_information_gives_nan_errors_not_failure() {
-        let fisher = Mat::from_fn(2, 2, |_, _| 1.0);
-        let summary = wald_summary(&[0.5, 0.5], Some(&fisher));
+        let fisher = faer::Mat::from_fn(2, 2, |_, _| 1.0);
+        let factor = crate::linalg::cholesky_factor_logdet(&fisher).ok();
+        let summary = wald_summary(&[0.5, 0.5], factor.as_ref());
         assert!(summary.covariance.is_none());
         assert!(summary.standard_errors.iter().all(|se| se.is_nan()));
         assert!(summary.p_values.iter().all(|p| p.is_nan()));

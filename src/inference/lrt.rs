@@ -5,7 +5,7 @@ use faer::{Mat, MatRef};
 use crate::inference::distributions::{chi_squared_log_sf, chi_squared_sf};
 use crate::inference::{Estimate, InferenceStatus};
 use crate::linalg::spd_solve;
-use crate::solver::{IterationQuantities, NewtonOptions, newton_raphson};
+use crate::solver::{IterationQuantities, NewtonOptions, Objective, newton_raphson};
 use crate::validation::validate_indices;
 use crate::{FitStatus, Result};
 
@@ -128,15 +128,15 @@ impl LrtResult {
 impl Estimate {
     /// Penalized likelihood ratio test that the coefficients at `indices` are all zero.
     ///
-    /// The closure `compute_quantities` evaluates the model at a full-length coefficient vector
-    /// that is zero at `indices`. When a fit does not converge, the method returns `Ok` with a
+    /// `make_objective` builds the full-parameter objective only when the full fit converged and
+    /// has a finite log-likelihood. When a fit does not converge, the method returns `Ok` with a
     /// nonconvergence status.
-    pub(crate) fn likelihood_ratio_test(
+    pub(crate) fn likelihood_ratio_test<O: Objective>(
         &self,
         indices: &[usize],
         warm_start: bool,
         solver: NewtonOptions,
-        compute_quantities: impl FnMut(&[f64]) -> Result<IterationQuantities>,
+        make_objective: impl FnOnce() -> O,
     ) -> Result<LrtResult> {
         validate_indices(indices, self.beta.len())?;
         let degrees_of_freedom = indices.len();
@@ -167,7 +167,7 @@ impl Estimate {
             self.log_likelihood,
             beta_start,
             solver,
-            compute_quantities,
+            make_objective(),
         )
     }
 }
@@ -205,21 +205,67 @@ fn constrained_warm_start(
         .then_some(beta_free)
 }
 
+struct ConstrainedObjective<O> {
+    objective: O,
+    free_indices: Vec<usize>,
+    beta_full: Vec<f64>,
+}
+
+impl<O: Objective> Objective for ConstrainedObjective<O> {
+    fn evaluate(&mut self, beta_free: &[f64]) -> Result<IterationQuantities> {
+        for (&idx, &value) in self.free_indices.iter().zip(beta_free) {
+            self.beta_full[idx] = value;
+        }
+        let n_free = self.free_indices.len();
+        let quantities = self.objective.evaluate(&self.beta_full)?;
+        Ok(IterationQuantities {
+            log_likelihood: quantities.log_likelihood,
+            log_likelihood_scale: quantities.log_likelihood_scale,
+            modified_score: self
+                .free_indices
+                .iter()
+                .map(|&j| quantities.modified_score[j])
+                .collect(),
+            step_matrix: Mat::from_fn(n_free, n_free, |i, j| {
+                quantities.step_matrix[(self.free_indices[i], self.free_indices[j])]
+            }),
+            information: quantities.information.as_ref().map(|info| {
+                Mat::from_fn(n_free, n_free, |i, j| {
+                    info[(self.free_indices[i], self.free_indices[j])]
+                })
+            }),
+            gram_diagonal: quantities
+                .gram_diagonal
+                .as_ref()
+                .map(|diagonal| self.free_indices.iter().map(|&j| diagonal[j]).collect()),
+        })
+    }
+
+    fn linear_predictor_step_exceeds(&self, delta_free: &[f64], limit: f64) -> bool {
+        let mut delta_full = vec![0.0; self.beta_full.len()];
+        for (&idx, &value) in self.free_indices.iter().zip(delta_free) {
+            delta_full[idx] = value;
+        }
+        self.objective
+            .linear_predictor_step_exceeds(&delta_full, limit)
+    }
+}
+
 fn constrained_lrt(
     fixed: &[usize],
     n_parameters: usize,
     log_likelihood_full: f64,
     beta_initial_free: Option<Vec<f64>>,
     options: NewtonOptions,
-    mut compute_quantities: impl FnMut(&[f64]) -> Result<IterationQuantities>,
+    mut objective: impl Objective,
 ) -> Result<LrtResult> {
     let degrees_of_freedom = fixed.len();
     let free_indices: Vec<usize> = (0..n_parameters).filter(|j| !fixed.contains(j)).collect();
     let n_free = free_indices.len();
-    let mut beta_full = vec![0.0; n_parameters];
+    let beta_full = vec![0.0; n_parameters];
 
     if n_free == 0 {
-        let quantities = compute_quantities(&beta_full)?;
+        let quantities = objective.evaluate(&beta_full)?;
         return Ok(LrtResult::from_log_likelihoods(
             degrees_of_freedom,
             log_likelihood_full,
@@ -230,27 +276,15 @@ fn constrained_lrt(
     }
 
     let beta_start = beta_initial_free.unwrap_or_else(|| vec![0.0; n_free]);
-    let constrained = newton_raphson(options, beta_start, |beta_free| {
-        for (&idx, &value) in free_indices.iter().zip(beta_free) {
-            beta_full[idx] = value;
-        }
-        let quantities = compute_quantities(&beta_full)?;
-        Ok(IterationQuantities {
-            log_likelihood: quantities.log_likelihood,
-            modified_score: free_indices
-                .iter()
-                .map(|&j| quantities.modified_score[j])
-                .collect(),
-            step_matrix: Mat::from_fn(n_free, n_free, |i, j| {
-                quantities.step_matrix[(free_indices[i], free_indices[j])]
-            }),
-            information: None,
-            gram_diagonal: quantities
-                .gram_diagonal
-                .as_ref()
-                .map(|diagonal| free_indices.iter().map(|&j| diagonal[j]).collect()),
-        })
-    })?;
+    let constrained = newton_raphson(
+        options,
+        beta_start,
+        ConstrainedObjective {
+            objective,
+            free_indices,
+            beta_full,
+        },
+    )?;
 
     Ok(LrtResult::from_log_likelihoods(
         degrees_of_freedom,
