@@ -12,7 +12,7 @@ use crate::linalg::{
     weighted_gram,
 };
 use crate::simd::{axpy, dot, exp_shifted};
-use crate::solver::{FitStatus, IterationQuantities, NewtonOptions, newton_raphson};
+use crate::solver::{FitStatus, IterationQuantities, NewtonOptions, Objective, newton_raphson};
 use crate::sum::CompensatedSum;
 use crate::validation::{
     validate_feature_count, validate_finite_features, validate_nonnegative_weights,
@@ -239,7 +239,7 @@ impl<'a> CoxModel<'a> {
         )?;
         let inputs = CaseInputs::new(data, self.sample_weight, self.offset)?;
         let mut objective = CoxObjective::new(data, &inputs, options.penalty_weight);
-        let result = newton_raphson(options.solver, beta_start, |beta| objective.evaluate(beta))?;
+        let result = newton_raphson(options.solver, beta_start, &mut objective)?;
         let estimate = Estimate::new(result);
 
         // The solver's last evaluation is at the accepted beta unless step halving failed.
@@ -406,7 +406,8 @@ impl CoxFit {
     }
 
     /// Newton decrement `sqrt(U' I^-1 U)` at the final iterate, where `U` is the modified score
-    /// and `I` is the Fisher information.
+    /// and `I` is the Fisher information (equivalently, the length of the Fisher-scoring step
+    /// `I^-1 U` in Wald standard-error units).
     ///
     /// Populated even when [`status`](Self::status) is not [`FitStatus::Converged`]. Returns
     /// `None` if `I` is not positive definite, has lost precision to cancellation, or if `U` is
@@ -560,10 +561,9 @@ impl CoxFit {
     /// out of bounds. Non-convergence of the full or constrained fit is not an error; it is
     /// reported via [`LrtResult::status`].
     pub fn likelihood_ratio_test(&self, indices: &[usize], warm_start: bool) -> Result<LrtResult> {
-        let mut objective = self.objective();
         self.estimate
-            .likelihood_ratio_test(indices, warm_start, self.options.solver, |beta| {
-                objective.evaluate(beta)
+            .likelihood_ratio_test(indices, warm_start, self.options.solver, || {
+                self.objective()
             })
     }
 
@@ -1363,6 +1363,48 @@ impl<'a> CoxObjective<'a> {
             beta,
             &mut self.workspace,
         )
+    }
+}
+
+impl Objective for CoxObjective<'_> {
+    fn evaluate(&mut self, beta: &[f64]) -> Result<IterationQuantities> {
+        CoxObjective::evaluate(self, beta)
+    }
+
+    fn linear_predictor_step_exceeds(&self, delta: &[f64], limit: f64) -> bool {
+        // Penalized fits have a strictly finite maximizer, so only unpenalized fits can diverge
+        // under monotone likelihood while rescaling keeps `max_delta` small.
+        if self.penalty_weight > 0.0 {
+            return false;
+        }
+        let mut min_step = f64::INFINITY;
+        let mut max_step = f64::NEG_INFINITY;
+        for i in 0..self.inputs.risk_set_rows() {
+            if self
+                .inputs
+                .eta_shift
+                .as_ref()
+                .is_some_and(|shift| shift[i] == f64::NEG_INFINITY)
+            {
+                continue;
+            }
+            let step: f64 = self
+                .data
+                .row(i)
+                .iter()
+                .zip(delta)
+                .map(|(&x, &d)| x * d)
+                .sum();
+            if !step.is_finite() {
+                return true;
+            }
+            min_step = min_step.min(step);
+            max_step = max_step.max(step);
+            if max_step - min_step >= limit {
+                return true;
+            }
+        }
+        false
     }
 }
 

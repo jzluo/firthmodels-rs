@@ -1112,3 +1112,29 @@ fn rounding_noise_accounts_for_penalty_cancellation_in_cox_log_likelihood() {
     let unscaled_coef = [scaled_fit.coefficients()[0] * scale];
     assert_close(&unscaled_coef, base_fit.coefficients(), 1e-7);
 }
+
+#[test]
+fn rescaled_unpenalized_monotone_likelihood_does_not_falsely_converge() {
+    let x: Vec<f64> = (1..=8).map(|t| f64::from(t) * 1e5).collect();
+    let time: Vec<f64> = (1..=8).map(f64::from).collect();
+    let event: Vec<bool> = (1..=8).map(|t| t % 2 == 1).collect();
+    let data = CoxData::new(MatrixView::from_row_major(&x, 8, 1).unwrap(), &time, &event).unwrap();
+
+    for decrement_tolerance in [1e-3, 0.0] {
+        let mut options = CoxOptions {
+            penalty_weight: 0.0,
+            ..CoxOptions::default()
+        };
+        options.solver.max_iterations = 25;
+        options.solver.step_tolerance = 1e-4;
+        options.solver.decrement_tolerance = decrement_tolerance;
+        let fit = data.model().options(options).fit().unwrap();
+        assert_ne!(
+            fit.status(),
+            FitStatus::Converged,
+            "decrement_tolerance={decrement_tolerance} falsely converged at iter {}",
+            fit.iterations()
+        );
+        assert!(fit.covariance().is_none());
+    }
+}

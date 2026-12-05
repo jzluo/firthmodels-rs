@@ -1407,3 +1407,139 @@ fn rounding_noise_handles_penalty_and_mixed_scale_cancellation() {
         assert_close(&[fit.intercept()], &[reference.intercept()], 1e-5);
     }
 }
+
+#[test]
+fn rescaled_unpenalized_separation_does_not_falsely_converge() {
+    // Scaling a separated predictor by 1e5 shrinks the raw coefficient step to 1e-5 (< xtol =
+    // 1e-4) while each logit still moves by ~1.0. Neither decrement_tolerance nor
+    // gradient_tolerance may declare convergence.
+    let x = [-1e5, 1e5];
+    let y = [0.0, 1.0];
+    let data =
+        LogisticData::without_intercept(MatrixView::from_row_major(&x, 2, 1).unwrap()).unwrap();
+
+    for decrement_tolerance in [1e-3, 0.0] {
+        let mut options = LogisticOptions {
+            penalty_weight: 0.0,
+            ..LogisticOptions::default()
+        };
+        options.solver.step_tolerance = 1e-4;
+        options.solver.decrement_tolerance = decrement_tolerance;
+        let fit = data.model(&y).options(options).fit().unwrap();
+        assert_ne!(
+            fit.status(),
+            FitStatus::Converged,
+            "decrement_tolerance={decrement_tolerance} falsely converged at iter {}",
+            fit.iterations()
+        );
+        assert!(fit.covariance().is_none());
+    }
+}
+
+#[test]
+fn saturated_warm_start_does_not_falsely_converge_at_iteration_zero() {
+    // At beta = 1e8, both logits are 1000 so Fisher information underflows to 0 and least squares
+    // returns a zero step while |score| = 1e-5 < gtol = 1e-4. The unique MLE is 0, so the solver
+    // must not declare convergence at 1e8.
+    let x = [1e-5, 1e-5];
+    let y = [0.0, 1.0];
+    let data =
+        LogisticData::without_intercept(MatrixView::from_row_major(&x, 2, 1).unwrap()).unwrap();
+    let options = LogisticOptions {
+        penalty_weight: 0.0,
+        ..LogisticOptions::default()
+    };
+    let fit = data
+        .model(&y)
+        .initial_parameters(&[1e8])
+        .options(options)
+        .fit()
+        .unwrap();
+    assert_ne!(fit.status(), FitStatus::Converged);
+    assert!(fit.covariance().is_none());
+
+    // Quasi-separated design with a saturated warm start leaves a rank-one Fisher matrix of all
+    // 0.5 entries and a zero score. Even when unpivoted Cholesky produces a spurious roundoff
+    // pivot, the solver must not declare convergence or expose a covariance matrix.
+    let quasi_x = [1.0, 1.0, 1.0, 1.0, 1.0, 0.0, -1.0, 0.0];
+    let quasi_y = [0.0, 1.0, 1.0, 0.0];
+    let quasi_fit =
+        LogisticData::without_intercept(MatrixView::from_row_major(&quasi_x, 4, 2).unwrap())
+            .unwrap()
+            .model(&quasi_y)
+            .initial_parameters(&[1000.0, -1000.0])
+            .options(options)
+            .fit()
+            .unwrap();
+    assert_ne!(quasi_fit.status(), FitStatus::Converged);
+    assert!(quasi_fit.covariance().is_none());
+    assert!(quasi_fit.newton_decrement().is_none());
+
+    // Three-level categorical quasi-separation with the intercept in column 0 leaves a rank-two
+    // Fisher matrix `[[99.1, 99.0, 0.1], [99.0, 99.0, 0], [0.1, 0, 0.1]]` whose column ordering
+    // inflates the unpivoted trailing Cholesky pivot to ~4.4e-7. Neither a saturated warm start
+    // nor a cold start that walks into saturation may falsely converge.
+    let cat_x = [
+        1.0, 1.0, 0.0, 1.0, 1.0, 0.0, 1.0, 0.0, 1.0, 1.0, 0.0, 1.0, 1.0, 0.0, 0.0,
+    ];
+    let cat_y = [0.0, 1.0, 0.0, 1.0, 1.0];
+    let cat_w = [198.0, 198.0, 0.2, 0.2, 1.0];
+    let cat_data =
+        LogisticData::without_intercept(MatrixView::from_row_major(&cat_x, 5, 3).unwrap()).unwrap();
+    let cat_warm = cat_data
+        .model(&cat_y)
+        .sample_weight(&cat_w)
+        .initial_parameters(&[1000.0, -1000.0, -1000.0])
+        .options(options)
+        .fit()
+        .unwrap();
+    assert_ne!(cat_warm.status(), FitStatus::Converged);
+    assert!(cat_warm.covariance().is_none());
+    assert!(cat_warm.newton_decrement().is_none());
+
+    let mut cold_options = options;
+    cold_options.solver.max_iterations = 50;
+    let cat_cold = cat_data
+        .model(&cat_y)
+        .sample_weight(&cat_w)
+        .options(cold_options)
+        .fit()
+        .unwrap();
+    assert_ne!(cat_cold.status(), FitStatus::Converged);
+    assert!(cat_cold.covariance().is_none());
+    assert!(cat_cold.newton_decrement().is_none());
+}
+
+#[test]
+fn tied_likelihood_accepts_ascending_steps_when_information_shrinks() {
+    // All trial log-likelihoods round to -ln(2) due to row 3's unit weight. As beta moves toward
+    // the finite MLE near 20, the score drops toward 0 even as the Fisher information shrinks.
+    let x = [1.0, 1.0, 1.0, 0.0];
+    let y = [1.0, 1.0, 0.0, 0.0];
+    let offset = [9.0_f64.ln(), -20.0, -20.0, 0.0];
+    let weight = [1e-18, 2e-19, 2e-19, 1.0];
+    let data =
+        LogisticData::without_intercept(MatrixView::from_row_major(&x, 4, 1).unwrap()).unwrap();
+    let options = LogisticOptions {
+        penalty_weight: 0.0,
+        ..LogisticOptions::default()
+    };
+    let fit = data
+        .model(&y)
+        .offset(&offset)
+        .sample_weight(&weight)
+        .options(options)
+        .fit()
+        .unwrap();
+    assert_eq!(fit.status(), FitStatus::Converged);
+    assert!(
+        fit.iterations() <= 10,
+        "expected convergence within 10 iterations, got {}",
+        fit.iterations()
+    );
+    assert!(
+        (fit.coefficients()[0] - 20.0).abs() < 1e-4,
+        "got {}",
+        fit.coefficients()[0]
+    );
+}

@@ -9,8 +9,8 @@ pub use lrt::LrtResult;
 pub use profile_ci::{ProfileBound, ProfileOptions, Tail};
 
 use crate::Result;
-use crate::linalg::cholesky_factor_logdet;
-use crate::solver::{FitStatus, NewtonResult};
+use crate::linalg::{cholesky_factor_logdet, has_cancelled_direction};
+use crate::solver::{FitStatus, IterationQuantities, NewtonResult};
 use wald::{WaldSummary, wald_confidence_intervals, wald_log10_p_values, wald_summary};
 
 /// Status of a penalized likelihood ratio test or a profile likelihood bound.
@@ -61,16 +61,19 @@ pub(crate) struct Estimate {
 
 impl Estimate {
     pub(crate) fn new(result: NewtonResult) -> Self {
-        let cancelled = result.quantities.step_matrix_cancelled();
-        let crate::solver::IterationQuantities {
+        let IterationQuantities {
             log_likelihood,
             modified_score,
             step_matrix,
             information,
+            gram_diagonal,
             ..
         } = result.quantities;
         // Wald inference and the Newton decrement use the Fisher information, not the step matrix.
         let information = information.unwrap_or(step_matrix);
+        // A converged fit already checked cancellation in `newton_raphson`.
+        let cancelled = !result.status.is_converged()
+            && has_cancelled_direction(&information, gram_diagonal.as_deref());
         let factor = (!cancelled)
             .then(|| cholesky_factor_logdet(&information).ok())
             .flatten();
@@ -83,11 +86,7 @@ impl Estimate {
             p_values,
         } = wald_summary(
             &result.beta,
-            result
-                .status
-                .is_converged()
-                .then_some(factor.as_ref())
-                .flatten(),
+            factor.as_ref().filter(|_| result.status.is_converged()),
         );
         Self {
             beta: result.beta,

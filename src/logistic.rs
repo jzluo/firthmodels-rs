@@ -11,7 +11,7 @@ use crate::linalg::{
     copy_lower_to_upper, mul_vec, normalized_qr_pivots, pivoted_cholesky_pivot_ratio,
     pivoted_qr_hat_logdet, weighted_gram,
 };
-use crate::solver::{FitStatus, IterationQuantities, NewtonOptions, newton_raphson};
+use crate::solver::{FitStatus, IterationQuantities, NewtonOptions, Objective, newton_raphson};
 use crate::sum::CompensatedSum;
 use crate::validation::{
     validate_feature_count, validate_finite_features, validate_nonnegative_weights,
@@ -296,7 +296,7 @@ impl<'a> LogisticModel<'a> {
             options.penalty_weight,
             &design_checked,
         );
-        let result = newton_raphson(options.solver, beta_start, |beta| objective.evaluate(beta))?;
+        let result = newton_raphson(options.solver, beta_start, &mut objective)?;
         objective.design_check.failure()?;
 
         Ok(LogisticFit {
@@ -471,10 +471,12 @@ impl LogisticFit {
     }
 
     /// Newton decrement `sqrt(U' I^-1 U)` at the final iterate, where `U` is the modified score
-    /// and `I` is the Fisher information.
+    /// and `I` is the Fisher information (equivalently, the length of the Fisher-scoring step
+    /// `I^-1 U` in Wald standard-error units).
     ///
     /// Populated even when [`status`](Self::status) is not [`FitStatus::Converged`]. Returns
-    /// `None` if `I` is not positive definite or if `U` is not finite.
+    /// `None` if `I` is not positive definite, has lost precision to cancellation, or if `U` is
+    /// not finite.
     #[must_use]
     pub fn newton_decrement(&self) -> Option<f64> {
         self.estimate.newton_decrement
@@ -518,11 +520,7 @@ impl LogisticFit {
             indices,
             warm_start,
             self.options.solver,
-            |beta| {
-                objective
-                    .get_or_insert_with(|| self.objective())
-                    .evaluate(beta)
-            },
+            || objective.insert(self.objective()),
         )?;
         if let Some(objective) = &objective {
             objective.design_check.failure()?;
@@ -1032,6 +1030,36 @@ impl<'a> LogisticObjective<'a> {
         let mut step_matrix = weighted_gram(rows, augmentation_weights, matrix_scratch);
         step_matrix += information.as_ref();
         step_matrix
+    }
+}
+
+impl Objective for LogisticObjective<'_> {
+    fn evaluate(&mut self, beta: &[f64]) -> Result<IterationQuantities> {
+        LogisticObjective::evaluate(self, beta)
+    }
+
+    fn linear_predictor_step_exceeds(&self, delta: &[f64], limit: f64) -> bool {
+        const BLOCK: usize = 256;
+        // Penalized fits have a strictly finite maximizer, so only unpenalized fits can diverge
+        // under separation while rescaling keeps `max_delta` small.
+        if self.penalty_weight > 0.0 {
+            return false;
+        }
+        let n = self.design.nrows();
+        let mut steps = [0.0; BLOCK];
+        for start in (0..n).step_by(BLOCK) {
+            let len = (n - start).min(BLOCK);
+            mul_vec(self.design.subrows(start, len), delta, &mut steps[..len]);
+            for (offset, &step) in steps[..len].iter().enumerate() {
+                if !self.unit_weights && self.sample_weight[start + offset] == 0.0 {
+                    continue;
+                }
+                if !step.is_finite() || step.abs() >= limit {
+                    return true;
+                }
+            }
+        }
+        false
     }
 }
 
